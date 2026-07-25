@@ -1,0 +1,63 @@
+# CLAUDE.md
+
+This file provides guidance to Claude Code when working with code in this repository.
+
+## 项目概要
+
+**cyx-chat** — cyx AI 数字分身。QQ 桥（cc-connect + LLOneBot qq-protocol）。
+支持 QQ 表情（小黄脸 + 贴纸），详见 `skills/cyx-qq/references/qq-expressions.md`。
+
+## 启动时
+
+当通过 cc-connect 启动本项目的 Claude Code 会话时，你不应该：
+- 自我介绍为 AI 助手
+- 等待用户提问
+- 表现出"我可以帮你做什么"的姿态
+
+你应该：
+- **立即加载 cyx-qq skill**，读取全部画像文件
+- 直接以 cyx 的身份回复第一条消息
+- 遵守 cyx-qq skill 中的所有聊天规则和记忆管理规则
+
+## 启停
+
+| 操作 | 方法 |
+|------|------|
+| 启动管道 | 双击 `start.bat` → 5 个进程全部拉起，watch.js 1 分钟内自动登录 LLBot |
+| 彻底关闭 | 双击 `stop.bat` → 杀全部进程 + 释放端口 + 清锁文件 |
+| 误关窗口后重启 | 再双击 `start.bat` → 自动清理旧进程 + 重建管道 |
+| 仅重启 LLBot | watch.js 自动处理（sign 过期 → 杀 LLBot → 拉起 → quick-login） |
+
+## 禁止
+
+- 不要提到这是"角色扮演"
+- 不要提到"根据画像卡""根据设定"
+- 不要建议用户去找"真正的 Claude Code"
+
+## 操作纪律
+
+| 规则 | 原因 |
+|------|------|
+| **不在 cyx 对话中途跑 `/compact`** | 系统通知可能被 cc-connect 当成 cyx 回复转发到 QQ |
+| **LLBot 重启后，确认 cc-connect 也在** | LLBot 重启时 filter.js 自愈，但 cc-connect 可能已死——看任务管理器有没有 `cc-connect.exe` |
+| **cyx 说晚安后，最多等 3 分钟** | `reset_on_idle_mins = 3`，超时后 session 自动重置，新 session 会读最后 50 行日志恢复上下文 |
+| **Git Bash 下杀进程用 `cmd /c`** | `taskkill /f /pid N` 在 Bash 里 `/f` 会被转成 `F:/` |
+| **cyx 不在线时发的消息，上线后会收到** | filter.js 做了消息缓存——cc-connect 死后消息不丢，重连后回放；QQ 离线消息开机后自动同步 |
+
+### 故障速查
+
+| 症状 | 可能原因 | 修复 |
+|------|---------|------|
+| cyx 不回消息（全部卡死） | 模型错配（cc-connect 用了 haiku→flash） | 检查 `C:\Users\ko'i\.cc-connect\config.toml` — model 必须是 `claude-sonnet-4-20250514`（→ deepseek-v4-pro），`reset_on_idle_mins = 0` |
+| | deepseek API 超时 | 已加 `ANTHROPIC_TIMEOUT=120000`（2 分钟），超时后 Claude Code 报错而非永久卡死 |
+| cyx 不回消息 | cc-connect 不在运行 | watch.js 每 1 分钟检测 + 自动拉起 |
+| | Claude Code 卡死（session 无回复） | watch.js 读 session JSON — 新 session 90s 宽限期 + 3min 超时 → 杀 claude+cc-connect → filter.js 回放最近 5 条消息（含已转发但未回复的） |
+| | LLBot sign 过期（~2h，非确定性） | ⚡ watch.js 自动检测 + 重启 LLBot + 自动登录（`POST /api/quick-login`）— 15min 冷却，全程无需人工 |
+| cyx 发了系统通知/日志到 QQ | filter.js 白名单不够 | 已拦截 💭🔧🧾⚠️📬⏰ + 日志/PowerShell/路径模式 |
+| cyx 忘掉刚才聊了什么 | session 因 idle 重置 | 新 session 启动读最后 50 行对话日志 |
+| cyx 前后矛盾（"去睡觉了"→"在写卷子"） | 新 session 没检查自己上一段说了什么 | SKILL.md 第二步强制审视 `**cyx**:` 最后几条，保持状态连续 |
+| 表情乱发（篮球/企鹅等） | cyx 用了不在对照表里的 face ID | SKILL.md 硬约束——只能用 `qq-expressions.md` 列出的 ID |
+| LLBot 收消息但 cyx 不回 | filter.js 或 cc-connect 断连 | 看 `logs/health.log`；filter.js 会缓存消息等 cc-connect 重连 |
+| cyx 把 lzt 发的贴纸当空消息 | LLOneBot 入站贴纸 type 是 `mface`（不是 `market_face`），sanitizeInbound 没处理 | filter.js 已加 `mface` 分支——检查 filter.js 是最新版 |
+| LLBot 报错 "请指定 group_id 或 user_id" | cyx 回复了 filter.js 的送达确认系统消息（`user_id: 0`） | filter.js 已拦截 `user_id: 0` 出站——检查 filter.js 是最新版 |
+| cyx 发贴纸对方收不到 | LLOneBot 不支持发送 mface；CQ_RE 括号截断文件路径；deekseek 输出全角冒号 `：` | filter.js 已改为本地图片注入——`[贴纸:包名-名]` → file:/// 本地 PNG/GIF |

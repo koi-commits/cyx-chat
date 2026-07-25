@@ -1,0 +1,10 @@
+node_modules/
+dist/
+dist2/
+logs/
+pids/
+*.pid
+.cc-connect/
+.DS_Store
+Thumbs.db
+proxy/config.json

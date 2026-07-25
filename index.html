@@ -1,0 +1,149 @@
+<!DOCTYPE html>
+<html lang="zh-CN" data-theme="light">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>cyx</title>
+  <link rel="stylesheet" href="css/style.css">
+</head>
+<body>
+
+<div class="app-container" id="app">
+
+  <!-- ═══ LEFT SIDEBAR ═══ -->
+  <aside class="sidebar">
+    <!-- Top: user avatar + search -->
+    <div class="sidebar-top">
+      <div class="user-avatar">我</div>
+      <div class="search-box">
+        <input type="text" placeholder="搜索" disabled class="search-input">
+      </div>
+    </div>
+
+    <!-- Contact list -->
+    <div class="contact-list" id="contactList">
+      <div class="contact-item active" data-id="cyx">
+        <div class="contact-avatar cyx-avatar">cx</div>
+        <div class="contact-info">
+          <div class="contact-name">cyx</div>
+          <div class="contact-status online" id="contactStatus">在线</div>
+        </div>
+      </div>
+    </div>
+
+    <!-- Bottom: settings + theme -->
+    <div class="sidebar-footer">
+      <button class="settings-toggle" id="settingsToggle" title="API Key">⚙</button>
+      <div class="api-key-panel" id="apiKeyPanel" style="display:none">
+        <input type="password" class="api-key-input" id="apiKeyInput"
+               placeholder="输入 DeepSeek API Key">
+        <button class="btn-save-key" id="btnSaveKey">保存</button>
+        <p class="api-key-hint">密钥仅保存在本地</p>
+      </div>
+      <button class="settings-toggle" id="personaBtn" title="角色设定补充">📝</button>
+      <button class="settings-toggle" id="envBtn" title="时间环境设定">🌍</button>
+      <button class="theme-toggle" id="themeToggle" title="切换主题">
+        <span class="theme-icon">🌙</span>
+      </button>
+    </div>
+  </aside>
+
+  <!-- ═══ RIGHT CHAT AREA ═══ -->
+  <main class="chat-main">
+    <!-- Chat header -->
+    <header class="chat-header">
+      <div class="chat-header-avatar cyx-avatar">cx</div>
+      <div class="chat-header-info">
+        <div class="chat-header-name">cyx</div>
+        <div class="chat-header-status" id="chatHeaderStatus">
+          <span class="status-dot online"></span> 在线
+        </div>
+      </div>
+    </header>
+
+    <!-- Message area -->
+    <div class="chat-messages" id="chatMessages">
+      <!-- Empty state -->
+      <div class="empty-state" id="emptyState">
+        <div class="empty-avatar cyx-avatar-large">cx</div>
+        <p class="empty-text">周末是 cyx 拿到手机的时间</p>
+        <p class="empty-sub">发消息开始聊天吧～</p>
+      </div>
+    </div>
+
+    <!-- Input bar -->
+    <div class="chat-input-bar">
+      <textarea class="msg-input" id="msgInput"
+                placeholder="输入消息..."
+                rows="1"
+                maxlength="2000"></textarea>
+      <button class="btn-send" id="btnSend" title="发送 (Enter)">发 送</button>
+    </div>
+  </main>
+</div>
+
+<!-- Toast -->
+<div class="toast" id="toast"></div>
+
+<!-- Persona Settings Modal -->
+<div class="modal-overlay" id="personaModal" style="display:none">
+  <div class="modal-panel">
+    <div class="modal-header">
+      <h2>📝 角色设定补充</h2>
+      <button class="modal-close" id="personaModalClose">✕</button>
+    </div>
+    <div class="modal-body">
+      <p class="modal-hint">
+        在这里补充 cyx 的新信息。这些内容会自动注入到 AI 的 system prompt 中，
+        也会保存到与 Claude Code 共享的记忆文件里。
+      </p>
+      <textarea class="persona-textarea" id="personaTextarea"
+                placeholder="例如：&#10;cyx 最近迷上了xxx...&#10;她和我约定xxx...&#10;她的xxx变了..."></textarea>
+      <div class="modal-actions">
+        <button class="btn-modal-save" id="btnPersonaSave">💾 保存到记忆</button>
+        <button class="btn-modal-summarize" id="btnAutoSummarize">🤖 从最近对话中提取要点</button>
+      </div>
+      <p class="modal-status" id="personaStatus"></p>
+    </div>
+  </div>
+</div>
+
+<!-- Environment Settings Modal -->
+<div class="modal-overlay" id="envModal" style="display:none">
+  <div class="modal-panel">
+    <div class="modal-header">
+      <h2>🌍 时间环境设定</h2>
+      <button class="modal-close" id="envModalClose">✕</button>
+    </div>
+    <div class="modal-body">
+      <p class="modal-hint">
+        设置 cyx 当前所处的客观环境。这些信息会直接注入到 system prompt，
+        影响她的对话内容和情绪反应。
+      </p>
+      <div class="env-presets">
+        <span class="env-preset-label">快捷模板：</span>
+        <button class="env-preset-btn env-preset-online" data-preset="holiday">🏖️ 假期中</button>
+        <button class="env-preset-btn env-preset-online" data-preset="weekend">📱 周末拿到手机</button>
+        <button class="env-preset-btn env-preset-offline" data-preset="exam">📚 考试周</button>
+        <button class="env-preset-btn env-preset-offline" data-preset="school">🏫 上课中</button>
+        <button class="env-preset-btn" data-preset="parents-visit">👨‍👩‍👧 父母来看她</button>
+        <button class="env-preset-btn" data-preset="homesick">🏠 想家了</button>
+        <button class="env-preset-btn" data-preset="good-mood">✨ 心情不错</button>
+      </div>
+      <textarea class="persona-textarea" id="envTextarea"
+                placeholder="描述 cyx 当前所处的时间、环境和客观状况，例如：&#10;&#10;当前时间：2026年11月中旬&#10;所处阶段：复读第三个星期&#10;客观事件：刚考完江科第一次月考，数学又挂了，英语年级第三&#10;天气：南昌入秋了，宿舍没暖气开始冷了&#10;特殊情境：这周末学校组织秋游，她有点期待"></textarea>
+      <div class="modal-actions">
+        <button class="btn-modal-save" id="btnEnvSave">💾 保存环境设定</button>
+        <button class="btn-modal-summarize" id="btnEnvClear">🗑 清除环境设定</button>
+      </div>
+      <div class="modal-actions" style="margin-top:4px">
+        <button class="btn-modal-summarize" id="btnEnvToPersona">🔄 根据环境更新角色状态</button>
+      </div>
+      <p class="modal-status" id="envStatus"></p>
+    </div>
+  </div>
+</div>
+
+<script src="js/app.js"></script>
+</body>
+</html>
