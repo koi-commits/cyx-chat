@@ -1,0 +1,930 @@
+// 对话监听器 v2 — checkpoint 文件驱动，多文件扫描，PMHQ 兼容
+// 所有状态落盘，不依赖内存。重启不丢进度。
+const fs = require('fs');
+const path = require('path');
+const crypto = require('crypto');
+const net = require('net');
+const http = require('http');
+const { spawn, execSync } = require('child_process');
+
+// === 单实例锁 ===
+const PID_FILE = path.join(__dirname, 'watch.pid');
+
+function acquireLock() {
+  try {
+    if (fs.existsSync(PID_FILE)) {
+      const oldPid = parseInt(fs.readFileSync(PID_FILE, 'utf8').trim(), 10);
+      if (isAlive(oldPid)) {
+        console.log(`[watch] 已有实例运行 (PID ${oldPid})，本进程退出`);
+        process.exit(0);
+      }
+      console.log(`[watch] 清理僵尸 PID 文件 (${oldPid} 已不存在)`);
+    }
+  } catch (e) { /* ignore */ }
+  fs.writeFileSync(PID_FILE, String(process.pid));
+  console.log(`[watch] 单实例锁已获取 (PID ${process.pid})`);
+}
+
+function isAlive(pid) {
+  try {
+    const result = execSync(`tasklist /fi "PID eq ${pid}" /fo csv /nh`, { timeout: 3000, encoding: 'utf8' });
+    return result.includes('node.exe') || result.includes(String(pid));
+  } catch { return false; }
+}
+
+function releaseLock() {
+  try { if (fs.existsSync(PID_FILE)) fs.unlinkSync(PID_FILE); } catch (e) { /* ignore */ }
+}
+
+// === 配置 ===
+const LOG_DIRS = ['D:/LLBot/bin/llbot/data/logs', 'D:/LLBot/data/logs'];
+const MEMORY_DIR = "C:/Users/ko'i/.claude/projects/D--Claude-code/memory";
+const CONV_LOG = path.join(MEMORY_DIR, 'cyx-conversation-log.md');
+const CHECKPOINT = path.join(__dirname, '..', 'logs', 'watch-checkpoint.json');
+const LZT_QQ = '2677900455';
+const CYX_QQ = '3981196346';
+const DISTILL_SCRIPT = path.join(__dirname, 'distill.js');
+
+// === 新正则（PMHQ 格式兼容） ===
+// 入站：昵称可变（koi/Sakura），用 \S+ 匹配
+const RE_IN = new RegExp(`\\[收-私\\] \\S+\\(${LZT_QQ}\\)：(.+)`);
+// 出站时间戳
+const LOG_TS_RE = /^(\d{4}-\d{2}-\d{2} \d{2}:\d{2}):\d{2}/;
+
+// === Distill 触发阈值 ===
+const DISTILL_MIN_EXCHANGES = 3;
+const DISTILL_MAX_EXCHANGES = 50;
+const DISTILL_IDLE_MINUTES = 30;
+const DISTILL_MAX_GAP_HOURS = 2;
+
+// 当前内存状态（只是缓存，真相在 checkpoint）
+let checkpoint = null;     // 从文件加载的 checkpoint 对象
+let lastIn = null;         // 最近一条 lzt 消息 { text, time }
+let distilling = false;    // 是否有 distill 进程在跑
+
+// === Checkpoint 操作 ===
+function loadCheckpoint() {
+  try {
+    if (fs.existsSync(CHECKPOINT)) {
+      checkpoint = JSON.parse(fs.readFileSync(CHECKPOINT, 'utf8'));
+    }
+  } catch (e) { /* 损坏则重建 */ }
+  if (!checkpoint || typeof checkpoint !== 'object') {
+    checkpoint = { files: {}, unDistilled: 0, lastDistill: null, distilling: false };
+  }
+  // 兼容旧格式
+  if (!checkpoint.files) checkpoint.files = {};
+  if (typeof checkpoint.unDistilled !== 'number') checkpoint.unDistilled = 0;
+  if (!checkpoint.lastDistill) checkpoint.lastDistill = null;
+  if (typeof checkpoint.distilling !== 'boolean') checkpoint.distilling = false;
+}
+
+function saveCheckpoint() {
+  try {
+    const dir = path.dirname(CHECKPOINT);
+    if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
+    const tmp = CHECKPOINT + '.tmp';
+    fs.writeFileSync(tmp, JSON.stringify(checkpoint, null, 2), 'utf8');
+    fs.renameSync(tmp, CHECKPOINT);
+  } catch (e) {
+    console.error('[watch] checkpoint 写入失败:', e.message);
+  }
+}
+
+// === 日志文件发现与指纹 ===
+// 根据 checkpoint 中的文件名 key 解析磁盘完整路径（遍历两个日志目录）
+function entryPath(name) {
+  for (const dir of LOG_DIRS) {
+    try {
+      const p = path.join(dir, name);
+      if (fs.existsSync(p)) return p;
+    } catch {}
+  }
+  return path.join(LOG_DIRS[0], name);
+}
+
+function computeFingerprint(filePath) {
+  try {
+    const fd = fs.openSync(filePath, 'r');
+    const buf = Buffer.alloc(1024);
+    const n = fs.readSync(fd, buf, 0, 1024, 0);
+    fs.closeSync(fd);
+    return crypto.createHash('md5').update(buf.slice(0, n)).digest('hex').slice(0, 12);
+  } catch { return null; }
+}
+
+function findAllLogs() {
+  let candidates = [];
+  for (const dir of LOG_DIRS) {
+    try {
+      const files = fs.readdirSync(dir)
+        .filter(f => f.startsWith('llbot-') && f.endsWith('.log') && !f.includes('stdout') && !f.includes('webui'))
+        .map(f => ({ name: f, path: path.join(dir, f) }));
+      candidates = candidates.concat(files);
+    } catch (e) { /* 目录不存在 */ }
+  }
+  candidates.sort((a, b) => a.name.localeCompare(b.name));
+  return candidates;
+}
+
+// === 行解析（PMHQ 格式） ===
+function extractOutboundText(line) {
+  if (!line.includes('send_private_msg')) return null;
+
+  // 纯文本: message: '...'
+  const simpleRe = /message:\s*'((?:[^'\\]|\\')*?)'(?:\s*[,}])/;
+  const sm = line.match(simpleRe);
+  if (sm) {
+    const userMatch = line.match(/user_id:\s*(\d+)/);
+    if (userMatch && userMatch[1] === LZT_QQ) {
+      return sm[1].replace(/\\'/g, "'").replace(/\\n/g, '\n');
+    }
+  }
+
+  // 数组: message: [ { type: 'text', data: { text: '...' } }, ... ]
+  const arrIdx = line.indexOf('message: [');
+  if (arrIdx === -1) return null;
+  const userMatch = line.match(/user_id:\s*(\d+)/);
+  if (!userMatch || userMatch[1] !== LZT_QQ) return null;
+
+  const parts = [];
+  const textRe = /\{\s*type:\s*'text',\s*data:\s*\{\s*text:\s*'((?:[^'\\]|\\')*?)'\s*\}\s*\}/g;
+  let m;
+  while ((m = textRe.exec(line)) !== null) {
+    parts.push(m[1].replace(/\\'/g, "'").replace(/\\n/g, '\n'));
+  }
+  return parts.length > 0 ? parts.join('') : null;
+}
+
+function parseLine(line) {
+  const timeMatch = line.match(LOG_TS_RE);
+  const logTime = timeMatch ? timeMatch[1] : null;
+
+  // lzt 的消息
+  const inMatch = line.match(RE_IN);
+  if (inMatch) {
+    lastIn = { text: inMatch[1].trim(), time: logTime };
+    return null;
+  }
+
+  // cyx 的回复
+  if (!lastIn) return null;
+  const outText = extractOutboundText(line);
+  if (!outText) return null;
+
+  const pair = { lzt: lastIn.text, lztTime: lastIn.time, cyx: outText, cyxTime: logTime };
+  lastIn = null;
+  return pair;
+}
+
+// === 写入记忆（原子追加） ===
+function appendToLog(pair) {
+  try {
+    if (!fs.existsSync(MEMORY_DIR)) {
+      fs.mkdirSync(MEMORY_DIR, { recursive: true });
+    }
+  } catch (e) {
+    console.error('[watch] 无法创建记忆目录:', e.message);
+    return false;
+  }
+
+  const now = new Date();
+  const dateStr = now.toISOString().slice(0, 10);
+
+  function tsNow() {
+    return `${now.getFullYear()}-${String(now.getMonth()+1).padStart(2,'0')}-${String(now.getDate()).padStart(2,'0')} ${String(now.getHours()).padStart(2,'0')}:${String(now.getMinutes()).padStart(2,'0')}`;
+  }
+
+  // 读现有内容（只读，不修改已写内容）
+  let content = '';
+  try {
+    if (fs.existsSync(CONV_LOG)) content = fs.readFileSync(CONV_LOG, 'utf8');
+  } catch (e) { /* 文件不存在则重头写 */ }
+
+  const todayHeader = `## ${dateStr}`;
+  let newContent = '';
+  if (!content.includes(todayHeader)) {
+    newContent += `\n\n${todayHeader}\n\n`;
+  }
+
+  const lztTs = pair.lztTime || tsNow();
+  const cyxTs = pair.cyxTime || tsNow();
+  newContent += `[${lztTs}] **lzt**: ${pair.lzt}\n[${cyxTs}] **cyx**: ${pair.cyx}\n\n`;
+
+  // 原子写入：读-追加-写临时文件-rename
+  const tmpPath = CONV_LOG + '.tmp';
+  fs.writeFileSync(tmpPath, content + newContent, 'utf8');
+  fs.renameSync(tmpPath, CONV_LOG);
+
+  checkpoint.unDistilled++;
+  const timeStr = now.toLocaleString('zh-CN', { timeZone: 'Asia/Shanghai' });
+  console.log(`[watch] ${timeStr} — #${checkpoint.unDistilled} 已追加: lzt("${pair.lzt.slice(0, 20)}...") → cyx("${pair.cyx.slice(0, 20)}...")`);
+  return true;
+}
+
+// === 多文件扫描（checkpoint 驱动） ===
+function scan() {
+  const logFiles = findAllLogs();
+  if (logFiles.length === 0) return;
+
+  let anyNew = false;
+
+  for (const lf of logFiles) {
+    // 清理 checkpoint 中已不在磁盘的条目
+    const entry = checkpoint.files[lf.name];
+
+    // 惰性重评估：即使标记 done，若文件仍在增长（offset < 实际大小）也要继续读
+    if (entry && entry.done) {
+      try {
+        const stat = fs.statSync(lf.path);
+        if (entry.offset < stat.size) {
+          console.log(`[watch] done 但文件增长: ${lf.name} (offset ${entry.offset} < size ${stat.size})，重置继续读`);
+          entry.done = false;
+        }
+      } catch { /* 文件不可读，保持 done */ }
+    }
+
+    if (entry && entry.done) continue; // 已完成，跳过
+
+    // 指纹检查——同名但内容不同（LLBot 同分钟重启）
+    if (entry) {
+      const fp = computeFingerprint(lf.path);
+      if (fp && entry.fingerprint !== fp) {
+        console.log(`[watch] 指纹变化: ${lf.name} (${entry.fingerprint} → ${fp})，从头读`);
+        entry.fingerprint = fp;
+        entry.offset = 0;
+      }
+    } else {
+      // 新文件
+      const fp = computeFingerprint(lf.path);
+      if (!fp) continue;
+      checkpoint.files[lf.name] = { fingerprint: fp, offset: 0, done: false };
+    }
+
+    const current = checkpoint.files[lf.name];
+    try {
+      const stat = fs.statSync(lf.path);
+
+      // 文件被截断
+      if (stat.size < current.offset) {
+        console.log(`[watch] 文件截断: ${lf.name} (${current.offset} → ${stat.size})`);
+        current.offset = 0;
+      }
+
+      if (stat.size <= current.offset) continue;
+
+      // 读取新内容
+      const fd = fs.openSync(lf.path, 'r');
+      const readLen = stat.size - current.offset;
+      const buf = Buffer.alloc(readLen);
+      fs.readSync(fd, buf, 0, readLen, current.offset);
+      fs.closeSync(fd);
+      current.offset = stat.size;
+
+      const lines = buf.toString('utf8').split('\n');
+      for (const line of lines) {
+        const pair = parseLine(line);
+        if (pair) {
+          if (appendToLog(pair)) anyNew = true;
+        }
+      }
+    } catch (e) {
+      if (e.code !== 'ENOENT') console.error(`[watch] scan error ${lf.name}:`, e.message);
+    }
+  }
+
+  if (anyNew) saveCheckpoint();
+
+  // 检查 distill 触发
+  checkDistill();
+}
+
+// === Distill 触发（五重条件，从 checkpoint 读数） ===
+function checkDistill() {
+  if (distilling) {
+    // 检查 distill 进程是否还在跑
+    if (!isDistillRunning()) {
+      console.log('[watch] 上一个 distill 进程已结束，重置标记');
+      distilling = false;
+      checkpoint.distilling = false;
+      saveCheckpoint();
+    } else {
+      return; // 还在跑，不触发新的
+    }
+  }
+
+  const unDistilled = checkpoint.unDistilled;
+  if (unDistilled < DISTILL_MIN_EXCHANGES) return;
+
+  let shouldTrigger = false;
+  let reason = '';
+
+  // ① 轮数兜底
+  if (unDistilled >= DISTILL_MAX_EXCHANGES) {
+    shouldTrigger = true;
+    reason = `达到 ${unDistilled} 轮（阈值 ${DISTILL_MAX_EXCHANGES}）`;
+  }
+
+  // ② 自然停歇（从对话日志文件时间戳判断）
+  if (!shouldTrigger) {
+    const lastMsgTime = getLastMessageTime();
+    if (lastMsgTime) {
+      const idleMins = (Date.now() - lastMsgTime) / 60000;
+      if (idleMins >= DISTILL_IDLE_MINUTES) {
+        shouldTrigger = true;
+        reason = `停歇 ${Math.round(idleMins)} 分钟`;
+      }
+    }
+  }
+
+  // ③ 时间天花板
+  if (!shouldTrigger && checkpoint.lastDistill) {
+    const gapHours = (Date.now() - new Date(checkpoint.lastDistill).getTime()) / 3600000;
+    if (gapHours >= DISTILL_MAX_GAP_HOURS) {
+      shouldTrigger = true;
+      reason = `距上次提炼 ${Math.round(gapHours)} 小时`;
+    }
+  }
+
+  if (!shouldTrigger) return;
+
+  console.log(`[watch] 🧠 触发记忆提炼 (${reason})`);
+  checkpoint.distilling = true;
+  checkpoint.lastDistill = new Date().toISOString();
+  distilling = true;
+  saveCheckpoint();
+
+  // 有未提炼的新对话时强制提炼（distill 有"今日已提炼"检查，不带 --force 可能跳过新对话）
+  const distillArgs = [DISTILL_SCRIPT];
+  if ((checkpoint.unDistilled || 0) > 0) distillArgs.push('--force');
+  const child = spawn(process.execPath, distillArgs, {
+    stdio: 'inherit',
+    cwd: __dirname
+  });
+  child.on('exit', (code) => {
+    console.log(`[watch] 提炼完成 (exit ${code})`);
+    if (code === 0) {
+      checkpoint.unDistilled = 0;
+      // 只把"已读完"的旧文件标 done；正在增长/未读完的文件保持 false，下次继续读追加内容
+      for (const key of Object.keys(checkpoint.files)) {
+        const entry = checkpoint.files[key];
+        const fp = computeFingerprint(entryPath(key));
+        const entryFp = entry ? entry.fingerprint : null;
+        const isDone = entry && entry.done;
+        // 若文件已读完（offset>=size）才标 done，否则保留未完成状态以便继续追读
+        if (isDone) continue; // 已是 done 的保持
+        // 这里不自动标 done —— 让 scan() 根据 offset 与文件大小自行判断
+        // 旧逻辑误把所有文件标 done 导致活跃文件新增内容不再被读取
+      }
+      // 修正：重置所有文件的 done 状态，让 scan() 基于 offset 重新判断（活跃文件会继续读）
+      for (const key of Object.keys(checkpoint.files)) {
+        const entry = checkpoint.files[key];
+        if (!entry) continue;
+        const fp = computeFingerprint(entryPath(key));
+        if (fp && entry.fingerprint === fp) {
+          // 文件未被替换——保留 offset，若 offset 落后于文件大小则 done 应为 false
+          try {
+            const p = entryPath(key);
+            const size = fs.statSync(p).size;
+            if (entry.offset >= size) {
+              entry.done = true; // 确实读完了
+            } else {
+              entry.done = false; // 文件还在增长，继续读
+            }
+          } catch { entry.done = true; }
+        }
+      }
+    }
+    checkpoint.distilling = false;
+    distilling = false;
+    saveCheckpoint();
+  });
+}
+
+// 获取对话日志中最后一条消息的时间戳
+function getLastMessageTime() {
+  try {
+    if (!fs.existsSync(CONV_LOG)) return null;
+    const content = fs.readFileSync(CONV_LOG, 'utf8');
+    const lines = content.split('\n');
+    // 从后往前找最近一条带时间戳的行
+    for (let i = lines.length - 1; i >= 0; i--) {
+      const m = lines[i].match(/^\[(\d{4}-\d{2}-\d{2} \d{2}:\d{2})\]/);
+      if (m) return new Date(m[1]).getTime();
+    }
+    return null;
+  } catch { return null; }
+}
+
+// 检查 distill 进程是否还在运行
+function isDistillRunning() {
+  try {
+    const result = execSync('tasklist /fi "IMAGENAME eq node.exe" /fo csv /nh', {
+      timeout: 3000, encoding: 'utf8'
+    });
+    // 简单检测：有 node.exe 在跑就行（不精确，但够用）
+    // 更精确的做法是读 PID 文件，但 spawn 的 child 我们没存 PID
+    return result.includes('node.exe');
+  } catch { return false; }
+}
+
+// === 启动时检查 — 条件④ ===
+function checkDistillOnStartup() {
+  if (checkpoint.distilling) {
+    // 上次可能 crash 了
+    if (!isDistillRunning()) {
+      console.log('[watch] 启动检测：上次 distill 标记残留，进程已不在，重置');
+      checkpoint.distilling = false;
+      distilling = false;
+      saveCheckpoint();
+    } else {
+      console.log('[watch] 启动检测：distill 仍在运行中，等待完成');
+      distilling = true;
+      return;
+    }
+  }
+
+  if (checkpoint.unDistilled < DISTILL_MIN_EXCHANGES) return;
+
+  // 距上次提炼 ≥ 30 分钟 且 有未提炼内容
+  if (checkpoint.lastDistill) {
+    const gapMins = (Date.now() - new Date(checkpoint.lastDistill).getTime()) / 60000;
+    if (gapMins < 30) return;
+  }
+
+  console.log(`[watch] 启动触发追炼 (${checkpoint.unDistilled} 条未提炼)`);
+  checkpoint.distilling = true;
+  checkpoint.lastDistill = new Date().toISOString();
+  distilling = true;
+  saveCheckpoint();
+
+  // 追炼同样强制处理新对话
+  const distillArgs = [DISTILL_SCRIPT];
+  if ((checkpoint.unDistilled || 0) > 0) distillArgs.push('--force');
+  const child = spawn(process.execPath, distillArgs, {
+    stdio: 'inherit',
+    cwd: __dirname
+  });
+  child.on('exit', (code) => {
+    console.log(`[watch] 追炼完成 (exit ${code})`);
+    if (code === 0) {
+      checkpoint.unDistilled = 0;
+      // 与提炼完成同样的修复：不误标活跃文件为 done
+      for (const key of Object.keys(checkpoint.files)) {
+        const entry = checkpoint.files[key];
+        if (!entry) continue;
+        const fp = computeFingerprint(entryPath(key));
+        if (fp && entry.fingerprint === fp) {
+          try {
+            const p = entryPath(key);
+            const size = fs.statSync(p).size;
+            if (entry.offset >= size) {
+              entry.done = true;
+            } else {
+              entry.done = false;
+            }
+          } catch { entry.done = true; }
+        }
+      }
+    }
+    checkpoint.distilling = false;
+    distilling = false;
+    saveCheckpoint();
+  });
+}
+
+// === 健康检查 ===
+const HEALTH_LOG = path.join(__dirname, '..', 'logs', 'health.log');
+const HEALTH_CHECK_MS = 60 * 1000;
+let lastHealthOk = true;
+let healthCheckCount = 0;
+
+function checkPort(port) {
+  return new Promise((resolve) => {
+    const sock = new net.Socket();
+    sock.setTimeout(3000);
+    sock.on('connect', () => { sock.destroy(); resolve(true); });
+    sock.on('error', () => resolve(false));
+    sock.on('timeout', () => { sock.destroy(); resolve(false); });
+    sock.connect(port, '127.0.0.1');
+  });
+}
+
+function checkCCConnect() {
+  try {
+    const result = execSync('tasklist /fi "IMAGENAME eq cc-connect.exe" /fo csv /nh', {
+      timeout: 5000, encoding: 'utf8'
+    });
+    return result.includes('cc-connect.exe');
+  } catch { return false; }
+}
+
+function checkClaudeCode() {
+  try {
+    const result = execSync('tasklist /fi "IMAGENAME eq claude.exe" /fo csv /nh', {
+      timeout: 5000, encoding: 'utf8'
+    });
+    return result.includes('claude.exe');
+  } catch { return false; }
+}
+
+// === 模型配置日志 ===
+function logModelConfig() {
+  try {
+    const ccConfig = fs.readFileSync('C:/Users/ko\'i/.cc-connect/config.toml', 'utf8');
+    const modelMatch = ccConfig.match(/model\s*=\s*"([^"]+)"/);
+    const ccModel = modelMatch?.[1] || '?';
+    const resetMatch = ccConfig.match(/reset_on_idle_mins\s*=\s*(\d+)/);
+    const idleMins = resetMatch?.[1] || '?';
+
+    const globalSettings = JSON.parse(fs.readFileSync('C:/Users/ko\'i/.claude/settings.json', 'utf8'));
+    const haikuModel = globalSettings.env?.ANTHROPIC_DEFAULT_HAIKU_MODEL || '(not set)';
+    const sonnetModel = globalSettings.env?.ANTHROPIC_DEFAULT_SONNET_MODEL || '(not set)';
+    const apiTimeout = globalSettings.env?.ANTHROPIC_TIMEOUT || '(not set)';
+
+    const now = new Date().toLocaleString('zh-CN', { timeZone: 'Asia/Shanghai' });
+    const line = `[${now}] 📋 模型配置: cc模型="${ccModel}" idle=${idleMins}min, Haiku→"${haikuModel}", Sonnet→"${sonnetModel}", timeout=${apiTimeout}ms\n`;
+    try {
+      const dir = path.dirname(HEALTH_LOG);
+      if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
+      fs.appendFileSync(HEALTH_LOG, line);
+    } catch {}
+    console.log(`[watch] ${line.trim()}`);
+  } catch (e) {
+    console.error('[watch] 读取模型配置失败:', e.message);
+  }
+}
+
+// === cc-connect 自动拉起 ===
+let lastCCRestartAttempt = 0;
+const CC_RESTART_COOLDOWN = 30000;
+
+function restartCCConnect() {
+  const now = Date.now();
+  if (now - lastCCRestartAttempt < CC_RESTART_COOLDOWN) return false;
+  lastCCRestartAttempt = now;
+
+  console.log('[watch] 🔧 尝试拉起 cc-connect...');
+  try {
+    const lockFile = 'C:/Users/ko\'i/.cc-connect/.config.toml.lock';
+    try { if (fs.existsSync(lockFile)) fs.unlinkSync(lockFile); } catch (e) { /* ignore */ }
+
+    const child = spawn('D:/nodejs/node.exe', [
+      'D:/nodejs/node_modules/cc-connect/run.js',
+      '-config', 'C:/Users/ko\'i/.cc-connect/config.toml'
+    ], { detached: true, stdio: 'ignore' });
+    child.unref();
+
+    setTimeout(() => {
+      if (checkCCConnect()) {
+        console.log('[watch] ✅ cc-connect 已拉起并验证存活');
+      } else {
+        console.log('[watch] ⚠️ cc-connect 进程未检测到（可能启动较慢或失败）');
+      }
+    }, 3000);
+
+    return true;
+  } catch (e) {
+    console.error('[watch] ❌ 拉起 cc-connect 失败:', e.message);
+    return false;
+  }
+}
+
+// === 卡死检测 ===
+const CC_SESSIONS_DIR = 'C:/Users/ko\'i/.cc-connect/sessions';
+const STUCK_TIMEOUT_MS = 3 * 60 * 1000;
+const STUCK_RESTART_COOLDOWN = 5 * 60 * 1000;
+let lastStuckRestart = 0;
+let lastSessionId = null;
+let lastSessionStart = 0;
+
+function checkStuckSession() {
+  if (Date.now() - lastStuckRestart < STUCK_RESTART_COOLDOWN) return false;
+
+  try {
+    if (!fs.existsSync(CC_SESSIONS_DIR)) return false;
+
+    const files = fs.readdirSync(CC_SESSIONS_DIR)
+      .filter(f => f.endsWith('.json'))
+      .map(f => path.join(CC_SESSIONS_DIR, f))
+      .filter(f => {
+        try { return fs.statSync(f).mtimeMs > Date.now() - 10 * 60 * 1000; }
+        catch { return false; }
+      });
+
+    if (files.length === 0) return false;
+
+    const sessionFile = files.reduce((a, b) =>
+      (fs.statSync(a).mtimeMs > fs.statSync(b).mtimeMs) ? a : b
+    );
+    const data = JSON.parse(fs.readFileSync(sessionFile, 'utf8'));
+
+    const activeId = data.active_session?.[`qq:${LZT_QQ}`];
+    if (!activeId) return false;
+
+    const session = data.sessions?.[activeId];
+    if (!session?.history?.length) return false;
+
+    if (session.agent_session_id !== lastSessionId) {
+      lastSessionId = session.agent_session_id;
+      lastSessionStart = Date.now();
+      return false;
+    }
+
+    const sessionAge = Date.now() - lastSessionStart;
+    if (sessionAge < 180 * 1000) return false;
+
+    const last = session.history[session.history.length - 1];
+    if (last.role !== 'user') return false;
+
+    const elapsed = Date.now() - new Date(last.timestamp).getTime();
+    if (elapsed < STUCK_TIMEOUT_MS) return false;
+
+    lastStuckRestart = Date.now();
+    const mins = Math.round(elapsed / 60000);
+    const preview = String(last.content || '').slice(0, 40);
+    const now = new Date().toLocaleString('zh-CN', { timeZone: 'Asia/Shanghai' });
+    console.log(`[watch] 🔴 卡死！最后消息 "${preview}" ${mins}分钟前无回复 → 强制重启`);
+
+    try {
+      const snapshot = {
+        agent_session_id: session.agent_session_id,
+        history_len: session.history.length,
+        last_role: last.role,
+        last_content_preview: String(last.content || '').slice(0, 100),
+        last_timestamp: last.timestamp,
+      };
+      const dir = path.dirname(HEALTH_LOG);
+      if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
+      fs.appendFileSync(HEALTH_LOG, `[${now}] 🔬 Session快照: ${JSON.stringify(snapshot)}\n`);
+    } catch {}
+
+    try { execSync('taskkill /f /im claude.exe', { timeout: 5000, stdio: 'ignore' }); } catch {}
+    try { execSync('taskkill /f /im cc-connect.exe', { timeout: 5000, stdio: 'ignore' }); } catch {}
+
+    const lockFile = 'C:/Users/ko\'i/.cc-connect/.config.toml.lock';
+    try { if (fs.existsSync(lockFile)) fs.unlinkSync(lockFile); } catch {}
+
+    try {
+      const dir = path.dirname(HEALTH_LOG);
+      if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
+      fs.appendFileSync(HEALTH_LOG, `[${now}] 🔴 卡死重启 — "${preview}" ${mins}分钟无回复\n`);
+    } catch {}
+
+    setTimeout(() => restartCCConnect(), 2000);
+    return true;
+  } catch (e) { return false; }
+}
+
+// === Sign 过期检测与 LLBot 自动重启 ===
+const SIGN_CHECK_COOLDOWN = 15 * 60 * 1000;
+const SIGN_LOG_SCAN_BYTES = 128 * 1024;
+const SIGN_ERROR_WINDOW_MS = 5 * 60 * 1000;
+let lastSignRestart = 0;
+
+const SIGN_ERROR_PATTERNS = [
+  /\[E\] sign \[Sign\/error\]/,
+  /\[SignToken\] acquire failed/,
+  /Saved session expired.*sign failed/,
+];
+
+function getRecentLogs(count) {
+  let candidates = [];
+  for (const dir of LOG_DIRS) {
+    try {
+      const files = fs.readdirSync(dir)
+        .filter(f => f.startsWith('llbot-') && f.endsWith('.log'))
+        .map(f => ({ name: f, path: path.join(dir, f), stat: fs.statSync(path.join(dir, f)) }));
+      candidates = candidates.concat(files);
+    } catch (e) { /* ignore */ }
+  }
+  candidates.sort((a, b) => b.stat.mtimeMs - a.stat.mtimeMs);
+  return candidates.slice(0, count);
+}
+
+function checkSignExpiry() {
+  if (Date.now() - lastSignRestart < SIGN_CHECK_COOLDOWN) return false;
+
+  const recentLogs = getRecentLogs(3);
+  if (recentLogs.length === 0) return false;
+
+  const now = Date.now();
+
+  for (const logEntry of recentLogs) {
+    try {
+      if (logEntry.stat.size < 1024) continue;
+
+      const fd = fs.openSync(logEntry.path, 'r');
+      const readSize = Math.min(logEntry.stat.size, SIGN_LOG_SCAN_BYTES);
+      const buf = Buffer.alloc(readSize);
+      fs.readSync(fd, buf, 0, readSize, logEntry.stat.size - readSize);
+      fs.closeSync(fd);
+
+      const recent = buf.toString('utf8');
+      const lines = recent.split('\n');
+
+      for (const pattern of SIGN_ERROR_PATTERNS) {
+        for (const line of lines) {
+          if (pattern.test(line)) {
+            const timeMatch = line.match(/^(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2})/);
+            if (timeMatch) {
+              const logTime = new Date(timeMatch[1]).getTime();
+              if (now - logTime < SIGN_ERROR_WINDOW_MS) {
+                console.log(`[watch] 🔴 检测到 sign 过期: ${line.trim().slice(0, 130)}`);
+                return true;
+              }
+            }
+          }
+        }
+      }
+    } catch (e) { /* 文件被轮转/锁 */ }
+  }
+
+  return false;
+}
+
+// === LLBot 自动登录 ===
+const AUTO_LOGIN_COOLDOWN = 2 * 60 * 1000;
+let lastAutoLoginAttempt = 0;
+const WEBUI_TOKEN_FILE = 'D:/LLBot/bin/llbot/data/webui_token.txt';
+
+function getWebuiAuthHeader() {
+  try {
+    const token = fs.readFileSync(WEBUI_TOKEN_FILE, 'utf8').trim();
+    return crypto.createHash('sha256').update(token).digest('hex');
+  } catch { return null; }
+}
+
+function httpGet(host, port, path) {
+  return new Promise((resolve, reject) => {
+    const headers = {};
+    const authHash = getWebuiAuthHeader();
+    if (authHash) headers['X-Webui-Token'] = authHash;
+    const req = http.get({ hostname: host, port, path, timeout: 5000, headers }, (res) => {
+      let data = '';
+      res.on('data', chunk => { data += chunk; });
+      res.on('end', () => resolve(data));
+    });
+    req.on('error', reject);
+    req.on('timeout', () => { req.destroy(); reject(new Error('timeout')); });
+  });
+}
+
+function httpPost(host, port, path, body) {
+  return new Promise((resolve, reject) => {
+    const headers = { 'Content-Type': 'application/json' };
+    const authHash = getWebuiAuthHeader();
+    if (authHash) headers['X-Webui-Token'] = authHash;
+    headers['Content-Length'] = Buffer.byteLength(body);
+    const req = http.request({
+      hostname: host, port, path, method: 'POST',
+      headers, timeout: 5000
+    }, (res) => {
+      let data = '';
+      res.on('data', chunk => { data += chunk; });
+      res.on('end', () => resolve(data));
+    });
+    req.on('error', reject);
+    req.on('timeout', () => { req.destroy(); reject(new Error('timeout')); });
+    req.write(body);
+    req.end();
+  });
+}
+
+async function autoLoginLLBot(retries, delayMs) {
+  for (let i = 0; i < retries; i++) {
+    await new Promise(r => setTimeout(r, delayMs));
+    try {
+      const result = await httpPost('127.0.0.1', 3080, '/api/quick-login',
+        JSON.stringify({ uin: '3981196346' }));
+      const data = JSON.parse(result);
+      if (data.success) {
+        console.log(`[watch] ✅ LLBot 自动登录成功`);
+        return true;
+      }
+      if (i % 5 === 4) {
+        console.log(`[watch] LLBot quick-login 返回: ${result.slice(0, 100)} (${(i + 1) * delayMs / 1000}s)`);
+      }
+    } catch (e) {
+      if (i % 5 === 4) {
+        console.log(`[watch] 等待 LLBot WebUI :3080 就绪... (${(i + 1) * delayMs / 1000}s)`);
+      }
+    }
+  }
+  console.log('[watch] ⚠️ LLBot 自动登录超时，需手动 http://127.0.0.1:3080 登录');
+  return false;
+}
+
+async function restartLLBot() {
+  if (Date.now() - lastSignRestart < SIGN_CHECK_COOLDOWN) return;
+  lastSignRestart = Date.now();
+
+  const now = new Date().toLocaleString('zh-CN', { timeZone: 'Asia/Shanghai' });
+  console.log('[watch] 🔧 === 开始重启 LLBot (sign 过期) ===');
+
+  try {
+    const result = execSync('netstat -ano | findstr ":3001.*LISTENING"', {
+      timeout: 5000, encoding: 'utf8'
+    });
+    const lines = result.trim().split('\n');
+    for (const ln of lines) {
+      const pidMatch = ln.match(/\s+(\d+)\s*$/);
+      if (pidMatch) {
+        const pid = pidMatch[1];
+        execSync(`taskkill /f /pid ${pid}`, { timeout: 5000, stdio: 'ignore' });
+        console.log(`[watch] 已杀 LLBot 进程 (PID ${pid})`);
+      }
+    }
+  } catch (e) { /* 端口已释放 */ }
+
+  await new Promise(r => setTimeout(r, 3000));
+
+  const child = spawn('D:/nodejs/node.exe', ['D:/LLBot/bin/llbot/llbot.js'], {
+    detached: true,
+    stdio: 'ignore',
+    cwd: 'D:/LLBot/bin/llbot'
+  });
+  child.unref();
+  console.log('[watch] LLBot 进程已启动，等待 WebUI 就绪...');
+
+  const loginOk = await autoLoginLLBot(20, 3000);
+
+  try {
+    const dir = path.dirname(HEALTH_LOG);
+    if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
+    const status = loginOk ? '自动登录成功' : '自动登录超时需手动';
+    fs.appendFileSync(HEALTH_LOG, `[${now}] 🔴 Sign过期自动重启 → ${status}\n`);
+  } catch {}
+
+  console.log(`[watch] 🔧 === LLBot 重启完成 (登录: ${loginOk ? '✅ 自动' : '⚠️ 需手动'}) ===`);
+}
+
+async function healthCheck() {
+  healthCheckCount++;
+  const onebot = await checkPort(3001);
+  const webui = await checkPort(3080);
+  const filter = await checkPort(3002);
+  const ccconnect = checkCCConnect();
+  const claudeCode = checkClaudeCode();
+
+  if (checkSignExpiry()) {
+    restartLLBot();
+  }
+
+  if (webui && !onebot && Date.now() - lastAutoLoginAttempt > AUTO_LOGIN_COOLDOWN) {
+    lastAutoLoginAttempt = Date.now();
+    console.log('[watch] 🔧 检测到 LLBot WebUI 在线但未登录，尝试自动登录...');
+    autoLoginLLBot(20, 3000);
+  }
+
+  if (!ccconnect) restartCCConnect();
+  else checkStuckSession();
+
+  const ok = onebot && filter && ccconnect && claudeCode;
+
+  if (ok !== lastHealthOk) {
+    lastHealthOk = ok;
+    const now = new Date().toLocaleString('zh-CN', { timeZone: 'Asia/Shanghai' });
+    const detail = ok ? '全部正常' : `OneBot:${onebot ? '✅' : '❌'} Filter:${filter ? '✅' : '❌'} CC:${ccconnect ? '✅' : '❌'} Claude:${claudeCode ? '✅' : '❌'}`;
+    const line = `[${now}] ${ok ? '✅' : '❌'} ${detail}\n`;
+    console.log(`[watch] 健康状态变化: ${detail}`);
+    try {
+      const dir = path.dirname(HEALTH_LOG);
+      if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
+      fs.appendFileSync(HEALTH_LOG, line);
+    } catch (e) { /* ignore */ }
+  }
+
+  if (healthCheckCount % 10 === 0) {
+    const now = new Date().toLocaleString('zh-CN', { timeZone: 'Asia/Shanghai' });
+    const line = `[${now}] 心跳 #${healthCheckCount} — ${ok ? '正常' : '异常'}\n`;
+    try {
+      const dir = path.dirname(HEALTH_LOG);
+      if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
+      fs.appendFileSync(HEALTH_LOG, line);
+    } catch (e) { /* ignore */ }
+  }
+}
+
+// === 启动 ===
+acquireLock();
+process.on('exit', releaseLock);
+process.on('SIGINT', () => { releaseLock(); process.exit(0); });
+process.on('SIGTERM', () => { releaseLock(); process.exit(0); });
+
+console.log(`[watch] v2 开始监听 LLBot 日志...`);
+console.log(`[watch] 日志目录: ${LOG_DIRS.join(', ')}`);
+console.log(`[watch] lzt: ${LZT_QQ}  cyx: ${CYX_QQ}`);
+console.log(`[watch] 输出: ${CONV_LOG}`);
+console.log(`[watch] Checkpoint: ${CHECKPOINT}`);
+console.log(`[watch] 健康检查: 每 ${HEALTH_CHECK_MS / 60000} 分钟 → ${HEALTH_LOG}`);
+
+loadCheckpoint();
+console.log(`[watch] Checkpoint 已加载: ${Object.keys(checkpoint.files).length} 个文件, ${checkpoint.unDistilled} 条待提炼`);
+
+logModelConfig();
+scan();
+healthCheck();
+checkDistillOnStartup();
+setInterval(() => scan(), 5000);
+setInterval(healthCheck, HEALTH_CHECK_MS);

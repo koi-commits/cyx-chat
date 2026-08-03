@@ -1,0 +1,9 @@
+- [cyx-persona](cyx-persona.md) — cyx AI 分身角色设定，lzt 的高三同桌和同学
+- [cyx-conversation-log](cyx-conversation-log.md) — lzt 与 cyx 分身的对话记录，用于持续改善形象
+- [xiaoqiang-workflow](xiaoqiang-workflow.md) — 色情小说写作分工（2026-07-23 修订）：Claude 直写 + 策略 B v2 为默认，xiaoqiang 降级为可选密度调节器
+- [persona-card-immutability](persona-card-immutability.md) — 画像卡只读不可写，基于画像卡的创作独立存在，不回溯修改源数据
+- [bdsm-writing-guide](bdsm-writing-guide.md) — BDSM色情小说写作参考指南，现已整合入策略 B v2 框架
+- [xiaoqiang](xiaoqiang.md) — 写作技法库：通用铁律、14种类型技法、感官描写、策略 B v2 密度框架（§七）
+- [xiaoqiang-writing-quality](xiaoqiang-writing-quality.md) — 15 准则 + 策略 B v2：Claude 直写默认写作规范
+- [cyx-chat-git-rollback](cyx-chat-git-rollback.md) — git 回滚步骤 + 注意事项（回滚后必须 npm install）
+- [shelter-test-isolation](shelter-test-chat-ephemeral.md) — shelter 开发测试隔离：不污染DB、不动记忆/日志/画像卡，测试后清理

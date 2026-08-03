@@ -18,6 +18,22 @@ const DRY = process.argv.includes('--dry');
 const FORCE = process.argv.includes('--force');
 const BOOTSTRAP = process.argv.includes('--bootstrap');
 
+// === 彩排模式参数（D2/D6）===
+// --fixture <path>   用假对话替代真实日志（彩排用，绝不写入 supplements/索引）
+// --tech-log <path>  覆盖 tech-log 输出路径（彩排时指向沙箱目录，安全）
+const FIXTURE = (() => {
+  const i = process.argv.indexOf('--fixture');
+  return i >= 0 && process.argv[i + 1] ? process.argv[i + 1] : null;
+})();
+const TECH_LOG_OVERRIDE = (() => {
+  const i = process.argv.indexOf('--tech-log');
+  return i >= 0 && process.argv[i + 1] ? process.argv[i + 1] : null;
+})();
+// 彩排或 --dry 都只预览不写真实文件
+const PREVIEW = DRY || !!FIXTURE;
+
+const TECH_LOG = TECH_LOG_OVERRIDE || path.join(MEMORY_DIR, 'tech-log.md');
+
 // === 配置 ===
 const ARCHIVE_DAYS = 90;           // 超过此天数自动归档
 const COOLING_DAYS = 14;           // 冷却标记阈值
@@ -861,6 +877,125 @@ async function runBootstrap() {
 }
 
 // ============================================================
+//  tech-log 操作档案（D1/D2: 步骤 2.5）
+//  ============================================================
+
+function loadTechLog() {
+  try {
+    return fs.readFileSync(TECH_LOG, 'utf8');
+  } catch (e) {
+    return null; // 文件不存在
+  }
+}
+
+// 解析 API 返回的操作事实文本（- 任务：… 缩进字段）
+function parseOpsBlocks(opsText) {
+  const blocks = [];
+  let cur = null;
+  for (const line of opsText.split('\n')) {
+    const trimmed = line.trim();
+    if (!trimmed || trimmed === '无') continue;
+    if (/^[-•]\s+/.test(trimmed)) {
+      if (cur) blocks.push(cur);
+      const raw = trimmed.replace(/^[-•]\s+/, '').trim();
+      cur = { raw, fields: {} };
+      // "- 字段：值" 的第一行也解析进 fields（如 "- 任务：配置代理"）
+      const m = raw.match(/^(.+?)[：:]\s*(.+)$/);
+      if (m) cur.fields[m[1].trim()] = m[2].trim();
+    } else if (cur) {
+      const m = trimmed.match(/^(.+?)[：:]\s*(.+)$/);
+      if (m) cur.fields[m[1].trim()] = m[2].trim();
+    }
+  }
+  if (cur) blocks.push(cur);
+  return blocks;
+}
+
+// 丢弃 existing 中所有 header/速查表前缀（可能含旧残留），只留 "## 日期 · 主题" 节
+function stripTechLogExisting(existing) {
+  const lines = existing.split('\n');
+  let start = -1;
+  for (let i = 0; i < lines.length; i++) {
+    if (/^##\s+\d{4}-\d{2}-\d{2}\s*·/.test(lines[i])) { start = i; break; }
+  }
+  if (start === -1) return '';
+  return lines.slice(start).join('\n').trim();
+}
+
+// 把操作块格式化为 "## 日期 · 主题" 分节
+function buildOpsSections(blocks, today) {
+  let out = '';
+  for (const b of blocks) {
+    const f = b.fields;
+    const title = f['任务'] || b.raw || '技术协作';
+    const date = (f['日期'] && f['日期'] !== '无') ? f['日期'] : today;
+    out += `## ${date} · ${title}\n`;
+    out += `- **任务**: ${f['任务'] || title}\n`;
+    out += `  **关键配置**: ${f['关键配置'] || '—'}\n`;
+    out += `  **命令·路径**: ${f['命令·路径'] || '—'}\n`;
+    out += `  **结果**: ${f['结果'] || '—'}\n`;
+    out += `  **原文指针**: cyx-conversation-log.md @ ${date}\n\n`;
+  }
+  return out.trim();
+}
+
+// 从节标题 + 条目文本提取关键词（供速查表）
+function extractSectionKeywords(title, sectionText) {
+  const kws = new Set();
+  // 主题拆词（· | ，、 分隔），跳过含"字段："前缀的残渣
+  for (const part of title.split(/[·|,，、]/)) {
+    const p = part.trim();
+    if (p.length >= 2 && !/[：:]/.test(p)) kws.add(p);
+  }
+  // 条目中抓 2-4 字中文片段
+  const skip = new Set(['任务', '关键配置', '命令', '路径', '结果', '日期', '原文', '指针', 'cyx', 'lzt']);
+  const nounMatch = (sectionText || '').match(/[一-龥]{2,4}/g) || [];
+  for (const w of nounMatch) {
+    if (skip.has(w)) continue;
+    if (w.length >= 2) kws.add(w);
+    if (kws.size >= 8) break;
+  }
+  return [...kws].slice(0, 6);
+}
+
+// 重建关键词速查表：扫描全部 "## 日期 · 主题" 节，收集关键词
+function rebuildKeywordTOC(body) {
+  const rows = [];
+  const sectionRe = /^##\s+(\d{4}-\d{2}-\d{2})\s*·\s*(.+)$/gm;
+  let m;
+  while ((m = sectionRe.exec(body)) !== null) {
+    const date = m[1];
+    const title = m[2].trim();
+    const start = m.index + m[0].length;
+    const next = body.indexOf('\n## ', start);
+    const end = next === -1 ? body.length : next;
+    const sectionText = body.slice(start, end);
+    rows.push({ date, title, keywords: extractSectionKeywords(title, sectionText) });
+  }
+  if (rows.length === 0) return '';
+  let toc = '| 关键词 | 日期节 |\n|--------|--------|\n';
+  for (const r of rows) toc += `| ${r.keywords.join(' · ')} | ${r.date} |\n`;
+  return toc;
+}
+
+// 把新操作事实写进 tech-log.md（原子写 + 重建速查表）
+function writeOpsToTechLog(blocks, today) {
+  const now = new Date().toLocaleString('zh-CN', { timeZone: 'Asia/Shanghai' });
+  const newSections = buildOpsSections(blocks, today);
+  const existing = loadTechLog();
+  let body = existing ? stripTechLogExisting(existing) : '';
+  body = (body ? body + '\n\n' : '') + newSections;
+  const toc = rebuildKeywordTOC(body);
+  const header = `# cyx 技术工作档案 (tech-log)\n\n> 宽容的地图，不是真相源。原始对话真相在 cyx-conversation-log.md。\n> 自动生成 | 最后更新: ${now}\n\n`;
+  const md = header + (toc ? `## 关键词速查\n${toc}\n` : '') + body + '\n';
+  const tmp = TECH_LOG + '.tmp';
+  fs.writeFileSync(tmp, md, 'utf8');
+  fs.renameSync(tmp, TECH_LOG);
+  console.log(`[distill] tech-log 已更新 → ${TECH_LOG} (${md.length} 字)`);
+  return md;
+}
+
+// ============================================================
 //  主流程
 // ============================================================
 
@@ -872,7 +1007,8 @@ async function main() {
   }
 
   console.log('[distill] 读取对话日志...');
-  const logContent = fs.readFileSync(CONV_LOG, 'utf8');
+  const logContent = FIXTURE ? fs.readFileSync(FIXTURE, 'utf8') : fs.readFileSync(CONV_LOG, 'utf8');
+  if (FIXTURE) console.log(`[distill] 彩排模式: 使用 fixture ${FIXTURE}`);
 
   // 取最近 300 行
   const lines = logContent.split('\n');
@@ -880,7 +1016,7 @@ async function main() {
 
   // 检查是否已提炼过
   const today = new Date().toISOString().slice(0, 10);
-  if (!FORCE && logContent.includes(`### 形象改进笔记 · ${today}`)) {
+  if (!FORCE && !FIXTURE && logContent.includes(`### 形象改进笔记 · ${today}`)) {
     console.log('[distill] 今日已提炼过，跳过。用 --force 强制重新提炼。');
     return;
   }
@@ -920,6 +1056,13 @@ ${recentLines}
 - 社交圈新成员或变化
 - 具有长期记录价值的个人信息
 
+**不提取**（这些属于技术档案，不是人设事实）：
+- 技术协作类能力描述（如"cyx 会配代理""cyx 能修电脑""cyx 精通网络配置"）
+- 具体操作任务细节（命令、路径、配置参数、账号信息）
+- 纯技术任务的完成情况
+
+但保留关系层面的发展，例如"lzt 信任 cyx，把手机交给她全权操作"这类体现两人关系的事实。
+
 ===== 对话记录 =====
 ${recentLines}
 ===== 结束 =====
@@ -931,8 +1074,20 @@ ${recentLines}
   console.log(`[distill] 新事实:\n${facts}`);
 
   // === 步骤 3: 写入 supplements ===
-  if (DRY) {
-    console.log('\n[distill] --dry 模式，不写入。');
+  if (PREVIEW) {
+    console.log('\n[distill] ' + (FIXTURE ? '彩排模式' : '--dry 模式') + '，不写入 supplements。');
+    if (notes && notes.trim() && notes.trim() !== '无') {
+      console.log('[distill] [预览] 将追加改进笔记:');
+      console.log(notes);
+    } else {
+      console.log('[distill] 无改进笔记。');
+    }
+    if (facts && facts.trim() && facts.trim() !== '无新事实') {
+      console.log('[distill] [预览] 将追加新事实:');
+      console.log(facts);
+    } else {
+      console.log('[distill] 无新事实，supplements 不变（未被污染）');
+    }
   } else {
     const now = new Date().toLocaleString('zh-CN', { timeZone: 'Asia/Shanghai' });
 
@@ -959,6 +1114,52 @@ ${recentLines}
     } else {
       console.log('[distill] 无新事实，跳过。');
     }
+  }
+
+  // === 步骤 2.5: 提取操作事实 → tech-log ===
+  // 必须在下方"无新人设事实 return"之前执行，保证纯技术对话也成文（Q11）
+  console.log('[distill] 提取操作事实...');
+  const opsPrompt = `你是 cyx 的技术档案管理员。从以下对话中提取 lzt 委托 cyx 完成的"技术协作任务"（网络/电脑/手机/配置/账号等实操）。
+
+提取标准（同时满足）：
+- lzt 请 cyx 帮忙做的一件具体技术活
+- 对话里出现了 任务 / 关键配置 / 命令·路径 / 结果 中至少 2 项
+- 纯闲聊、纯感情表达、日常问候 一律不提取
+
+===== 对话记录 =====
+${recentLines}
+===== 结束 =====
+
+如果没有任何技术协作，只回复一个字："无"。
+如果有，每件任务按以下格式（每件一个块，以 - 开头）：
+
+- 任务：{一句话任务名}
+  关键配置：{配置细节，没有写"无"}
+  命令·路径：{用到的命令或路径，没有写"无"}
+  结果：{最终结果}
+  日期：{对话发生的日期 YYYY-MM-DD，没有写"无"}
+
+只输出上面的内容，不要其他任何文字。`;
+
+  const opsFacts = await callClaude(opsPrompt);
+  console.log(`[distill] 操作事实:\n${opsFacts}`);
+
+  if (opsFacts && opsFacts.trim() && opsFacts.trim() !== '无') {
+    const opsBlocks = parseOpsBlocks(opsFacts);
+    if (opsBlocks.length > 0) {
+      if (FIXTURE && !TECH_LOG_OVERRIDE) {
+        // 彩排且没给 --tech-log → 只预览不写
+        console.log('[distill] [彩排] tech-log 将追加（预览）:');
+        console.log(buildOpsSections(opsBlocks, today));
+      } else {
+        // 真实运行 或 彩排指向沙箱路径 → 写入（原子写 + 重建速查表）
+        writeOpsToTechLog(opsBlocks, today);
+      }
+    } else {
+      console.log('[distill] 操作事实解析失败，跳过 tech-log 写入');
+    }
+  } else {
+    console.log('[distill] 无操作事实，tech-log 不变');
   }
 
   // === 以下为索引更新（--dry 也预览但不写入）===
@@ -1006,8 +1207,8 @@ ${recentLines}
   // === 步骤 9: 写入 ===
   index.runCount = (index.runCount || 0) + 1;
 
-  if (DRY) {
-    console.log('\n[distill] --dry 模式，不写入索引。');
+  if (PREVIEW) {
+    console.log('\n[distill] ' + (FIXTURE ? '彩排模式' : '--dry 模式') + '，不写入索引。');
     console.log('[distill] 预览:');
     console.log(JSON.stringify(accepted, null, 2));
     console.log('\n=== Markdown 预览 ===');

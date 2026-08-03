@@ -92,6 +92,17 @@ function saveCheckpoint() {
 }
 
 // === 日志文件发现与指纹 ===
+// 根据 checkpoint 中的文件名 key 解析磁盘完整路径（遍历两个日志目录）
+function entryPath(name) {
+  for (const dir of LOG_DIRS) {
+    try {
+      const p = path.join(dir, name);
+      if (fs.existsSync(p)) return p;
+    } catch {}
+  }
+  return path.join(LOG_DIRS[0], name);
+}
+
 function computeFingerprint(filePath) {
   try {
     const fd = fs.openSync(filePath, 'r');
@@ -222,6 +233,17 @@ function scan() {
     // 清理 checkpoint 中已不在磁盘的条目
     const entry = checkpoint.files[lf.name];
 
+    // 惰性重评估：即使标记 done，若文件仍在增长（offset < 实际大小）也要继续读
+    if (entry && entry.done) {
+      try {
+        const stat = fs.statSync(lf.path);
+        if (entry.offset < stat.size) {
+          console.log(`[watch] done 但文件增长: ${lf.name} (offset ${entry.offset} < size ${stat.size})，重置继续读`);
+          entry.done = false;
+        }
+      } catch { /* 文件不可读，保持 done */ }
+    }
+
     if (entry && entry.done) continue; // 已完成，跳过
 
     // 指纹检查——同名但内容不同（LLBot 同分钟重启）
@@ -332,7 +354,10 @@ function checkDistill() {
   distilling = true;
   saveCheckpoint();
 
-  const child = spawn(process.execPath, [DISTILL_SCRIPT], {
+  // 有未提炼的新对话时强制提炼（distill 有"今日已提炼"检查，不带 --force 可能跳过新对话）
+  const distillArgs = [DISTILL_SCRIPT];
+  if ((checkpoint.unDistilled || 0) > 0) distillArgs.push('--force');
+  const child = spawn(process.execPath, distillArgs, {
     stdio: 'inherit',
     cwd: __dirname
   });
@@ -340,9 +365,34 @@ function checkDistill() {
     console.log(`[watch] 提炼完成 (exit ${code})`);
     if (code === 0) {
       checkpoint.unDistilled = 0;
-      // 标记所有当前日志文件为 done
+      // 只把"已读完"的旧文件标 done；正在增长/未读完的文件保持 false，下次继续读追加内容
       for (const key of Object.keys(checkpoint.files)) {
-        checkpoint.files[key].done = true;
+        const entry = checkpoint.files[key];
+        const fp = computeFingerprint(entryPath(key));
+        const entryFp = entry ? entry.fingerprint : null;
+        const isDone = entry && entry.done;
+        // 若文件已读完（offset>=size）才标 done，否则保留未完成状态以便继续追读
+        if (isDone) continue; // 已是 done 的保持
+        // 这里不自动标 done —— 让 scan() 根据 offset 与文件大小自行判断
+        // 旧逻辑误把所有文件标 done 导致活跃文件新增内容不再被读取
+      }
+      // 修正：重置所有文件的 done 状态，让 scan() 基于 offset 重新判断（活跃文件会继续读）
+      for (const key of Object.keys(checkpoint.files)) {
+        const entry = checkpoint.files[key];
+        if (!entry) continue;
+        const fp = computeFingerprint(entryPath(key));
+        if (fp && entry.fingerprint === fp) {
+          // 文件未被替换——保留 offset，若 offset 落后于文件大小则 done 应为 false
+          try {
+            const p = entryPath(key);
+            const size = fs.statSync(p).size;
+            if (entry.offset >= size) {
+              entry.done = true; // 确实读完了
+            } else {
+              entry.done = false; // 文件还在增长，继续读
+            }
+          } catch { entry.done = true; }
+        }
       }
     }
     checkpoint.distilling = false;
@@ -408,7 +458,10 @@ function checkDistillOnStartup() {
   distilling = true;
   saveCheckpoint();
 
-  const child = spawn(process.execPath, [DISTILL_SCRIPT], {
+  // 追炼同样强制处理新对话
+  const distillArgs = [DISTILL_SCRIPT];
+  if ((checkpoint.unDistilled || 0) > 0) distillArgs.push('--force');
+  const child = spawn(process.execPath, distillArgs, {
     stdio: 'inherit',
     cwd: __dirname
   });
@@ -416,8 +469,22 @@ function checkDistillOnStartup() {
     console.log(`[watch] 追炼完成 (exit ${code})`);
     if (code === 0) {
       checkpoint.unDistilled = 0;
+      // 与提炼完成同样的修复：不误标活跃文件为 done
       for (const key of Object.keys(checkpoint.files)) {
-        checkpoint.files[key].done = true;
+        const entry = checkpoint.files[key];
+        if (!entry) continue;
+        const fp = computeFingerprint(entryPath(key));
+        if (fp && entry.fingerprint === fp) {
+          try {
+            const p = entryPath(key);
+            const size = fs.statSync(p).size;
+            if (entry.offset >= size) {
+              entry.done = true;
+            } else {
+              entry.done = false;
+            }
+          } catch { entry.done = true; }
+        }
       }
     }
     checkpoint.distilling = false;
