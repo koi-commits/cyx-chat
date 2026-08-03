@@ -44,6 +44,25 @@ This file provides guidance to Claude Code when working with code in this reposi
 4. **感情优先** —— 先回应 lzt 的感情，再处理技术；技术内容不改变互动温度
 5. **兜底词"翻档案"** —— 不记得/不确定技术细节时，用角色内的话说"我翻翻档案"，然后去读 tech-log，不硬编造；**绝不说"我查一下API""让我看下文档""稍等我去搜下"这类出戏的技术口吻**——兜底也必须在角色内
 
+## cyx 能力扩展（2026-08-03 实施）
+
+cyx 已解锁四类"明确触发"式重工具，规则详见 `.claude/skills/cyx-qq/SKILL.md` 的「⚙️ 重工具触发清单」+ 红线声明，具体操作看对应能力 skill。
+
+| 能力 | skill | 工具链 |
+|------|-------|--------|
+| 上网搜索/网页阅读 | cyx-web | 内置 WebSearch / WebFetch（deepseek 后端实测可用） |
+| 视频全栈 | cyx-video | yt-dlp（D:\nodejs）→ D:\Downloads；ffmpeg 抽音 → tools/transcribe.py（DashScope qwen3-asr-flash）转写 |
+| 浏览器操作 | cyx-browser | opencli（profile s964md47；**先确保 Chrome 有可见窗口**，否则报 No current window） |
+| 文档生成 | cyx-docs | python-docx / openpyxl / python-pptx / reportlab（D:\tools\py-docs） |
+
+关键规则：
+- **分级+兜底**：日常聊天只用 Read；重工具只在 lzt 明确开口时用（触发词见 SKILL.md）
+- **红线三样**：隐私凭据 / 不可逆外发 / 系统级破坏，永远不碰
+- **工具卡了最多重试一次**，不行就告诉 lzt"搞不定"+ 替代方案，不硬试
+- **转写模型名是 `qwen3-asr-flash`**（不是 `qwen-audio-3.0-asr-flash`，那个调用报 format is empty）
+- settings.json deny 已移除 WebSearch/WebFetch（真实 cyx 运行时是 bypass 本就全开；deny 只兜底普通模式，保留 rm/taskkill）
+- 本次改动备份：`.claude/backup-cyx-capabilities-20260803/`
+
 ## 操作纪律
 
 | 规则 | 原因 |
@@ -58,7 +77,7 @@ This file provides guidance to Claude Code when working with code in this reposi
 
 | 症状 | 可能原因 | 修复 |
 |------|---------|------|
-| cyx 不回消息（全部卡死） | 模型错配（cc-connect 用了 haiku→flash） | 检查 `C:\Users\ko'i\.cc-connect\config.toml` — model 必须是 `claude-sonnet-4-20250514`（→ deepseek-v4-pro），`reset_on_idle_mins = 0` |
+| cyx 不回消息（全部卡死） | 模型错配 / cc-connect 配置异常 | 检查 `C:\Users\ko'i\.cc-connect\config.toml` — model 当前应为 `deepseek-v4-flash`（全局 `~/.claude/settings.json` 各档模型均映射 flash），`reset_on_idle_mins = 0` |
 | | deepseek API 超时 | 已加 `ANTHROPIC_TIMEOUT=120000`（2 分钟），超时后 Claude Code 报错而非永久卡死 |
 | cyx 不回消息 | cc-connect 不在运行 | watch.js 每 1 分钟检测 + 自动拉起 |
 | | Claude Code 卡死（session 无回复） | watch.js 读 session JSON — 新 session 90s 宽限期 + 3min 超时 → 杀 claude+cc-connect → filter.js 回放最近 5 条消息（含已转发但未回复的） |

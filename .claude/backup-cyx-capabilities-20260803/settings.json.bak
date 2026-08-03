@@ -1,0 +1,24 @@
+{
+  "thinking": false,
+  "statusLine": { "type": "none" },
+  "permissions": {
+    "allow": [
+      "Read(**)",
+      "Write(**)",
+      "Edit(**)",
+      "Skill(cyx-qq)",
+      "Bash(echo *)",
+      "Bash(date *)",
+      "Bash(ls *)",
+      "Bash(cat *)",
+      "Bash(wc *)",
+      "Bash(cc-connect *)"
+    ],
+    "deny": [
+      "Bash(rm *)",
+      "Bash(taskkill *)",
+      "WebSearch",
+      "WebFetch"
+    ]
+  }
+}

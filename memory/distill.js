@@ -57,7 +57,7 @@ const settings = JSON.parse(fs.readFileSync(
 ));
 const BASE_URL = settings.env.ANTHROPIC_BASE_URL || 'https://api.deepseek.com/anthropic';
 const API_KEY = settings.env.ANTHROPIC_AUTH_TOKEN;
-const MODEL = 'deepseek-v4-pro';
+const MODEL = 'deepseek-v4-flash';
 
 async function callClaude(prompt) {
   const res = await fetch(`${BASE_URL}/v1/messages`, {

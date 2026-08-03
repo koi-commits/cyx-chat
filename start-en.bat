@@ -32,7 +32,7 @@ start "cyx-filter" /min "D:\nodejs\node.exe" "D:\Claude code\cyx-chat\proxy\filt
 timeout /t 3 /nobreak >nul
 
 echo [3/5] Starting cc-connect...
-set ANTHROPIC_MODEL=deepseek-v4-pro
+:: Model comes from config.toml `model` field (currently deepseek-v4-flash)
 start "cyx-cc" /min "D:\nodejs\cc-connect.cmd" -config "C:\Users\ko'i\.cc-connect\config.toml"
 
 echo [4/5] Starting watch.js...

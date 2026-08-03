@@ -7,6 +7,10 @@
       "Write(**)",
       "Edit(**)",
       "Skill(cyx-qq)",
+      "Skill(cyx-web)",
+      "Skill(cyx-video)",
+      "Skill(cyx-browser)",
+      "Skill(cyx-docs)",
       "Bash(echo *)",
       "Bash(date *)",
       "Bash(ls *)",
@@ -16,9 +20,7 @@
     ],
     "deny": [
       "Bash(rm *)",
-      "Bash(taskkill *)",
-      "WebSearch",
-      "WebFetch"
+      "Bash(taskkill *)"
     ]
   }
 }

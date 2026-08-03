@@ -91,7 +91,7 @@ timeout /t 3 /nobreak >nul
 
 :: 3. cc-connect（消息桥接 → Claude Code）
 echo [3/5] 启动 cc-connect...
-set ANTHROPIC_MODEL=deepseek-v4-pro
+:: 模型由 config.toml 的 model 字段决定（当前 deepseek-v4-flash），此处不设 ANTHROPIC_MODEL
 start "cyx-cc" /min "D:\nodejs\cc-connect.cmd" -config "C:\Users\ko'i\.cc-connect\config.toml"
 echo        cyx-cc 已启动
 
