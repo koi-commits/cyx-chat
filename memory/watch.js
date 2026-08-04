@@ -45,6 +45,20 @@ const LZT_QQ = '2677900455';
 const CYX_QQ = '3981196346';
 const DISTILL_SCRIPT = path.join(__dirname, 'distill.js');
 
+// === QQ 小黄脸 face ID → 名称映射（与 filter.js 共用 face-map.json） ===
+// 纯表情出站消息落盘时生成占位文本（如 [表情:爱心]），避免整对丢失
+const FACE_MAP_PATH = path.join(__dirname, '..', 'proxy', 'face-map.json');
+const FACE_MAP = new Map();
+try {
+  const faceData = JSON.parse(fs.readFileSync(FACE_MAP_PATH, 'utf8'));
+  for (const [id, name] of Object.entries(faceData)) {
+    if (id.startsWith('_')) continue;
+    FACE_MAP.set(id, name);
+  }
+} catch (e) {
+  console.error('[watch] face-map.json 加载失败（纯表情回复将记录为 [表情:id]）:', e.message);
+}
+
 // === 新正则（PMHQ 格式兼容） ===
 // 入站：昵称可变（koi/Sakura），用 \S+ 匹配
 const RE_IN = new RegExp(`\\[收-私\\] \\S+\\(${LZT_QQ}\\)：(.+)`);
@@ -157,6 +171,29 @@ function extractOutboundText(line) {
   while ((m = textRe.exec(line)) !== null) {
     parts.push(m[1].replace(/\\'/g, "'").replace(/\\n/g, '\n'));
   }
+
+  // 纯表情/图片/提及回复兜底：无 text 段时把非文本段转成占位文本。
+  // 否则 cyx 只回表情（如纯爱心 face 66）时 outText 为 null，parseLine 会丢弃
+  // 整对——连对应的 lzt 入站消息也会一起丢失。
+  if (parts.length === 0) {
+    // 按消息出现顺序遍历所有非文本段（data 内字段均为扁平结构）
+    const segRe = /\{\s*type:\s*'(face|image|at)',\s*data:\s*\{[^}]*\}\s*\}/g;
+    let seg;
+    while ((seg = segRe.exec(line)) !== null) {
+      if (seg[1] === 'face') {
+        const idMatch = seg[0].match(/id:\s*'(\d+)'/);
+        const id = idMatch ? idMatch[1] : '?';
+        const name = FACE_MAP.get(id);
+        parts.push(name ? `[表情:${name}]` : `[表情:${id}]`);
+      } else if (seg[1] === 'image') {
+        parts.push('[图片]');
+      } else if (seg[1] === 'at') {
+        const qqMatch = seg[0].match(/qq:\s*'(\d+)'/);
+        parts.push(qqMatch ? `[@${qqMatch[1]}]` : '[@]');
+      }
+    }
+  }
+
   return parts.length > 0 ? parts.join('') : null;
 }
 

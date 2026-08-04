@@ -14,6 +14,9 @@ const INDEX_JSON = path.join(MEMORY_DIR, 'memory-index.json');
 const INDEX_MD = path.join(MEMORY_DIR, 'memory-index.md');
 const PERSONA = path.join(MEMORY_DIR, 'cyx-persona.md');
 
+// === Obsidian 知识库同步目标 ===
+const OBSIDIAN_VAULT_DIR = "D:/knowledge git";
+
 const DRY = process.argv.includes('--dry');
 const FORCE = process.argv.includes('--force');
 const BOOTSTRAP = process.argv.includes('--bootstrap');
@@ -33,6 +36,32 @@ const TECH_LOG_OVERRIDE = (() => {
 const PREVIEW = DRY || !!FIXTURE;
 
 const TECH_LOG = TECH_LOG_OVERRIDE || path.join(MEMORY_DIR, 'tech-log.md');
+
+// === 同步 distill 产物到 Obsidian 知识库（best-effort，失败不影响主流程） ===
+// 只在真实运行（非彩排/非 --dry）时执行；彩排/预览绝不写真实 Obsidian
+function syncToObsidian() {
+  if (PREVIEW) {
+    console.log('[distill] 彩排/dry 模式，跳过 Obsidian 同步');
+    return;
+  }
+  const copyIfExists = (src, relDir, filename) => {
+    try {
+      if (!fs.existsSync(src)) return;
+      const dir = path.join(OBSIDIAN_VAULT_DIR, relDir);
+      if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
+      fs.copyFileSync(src, path.join(dir, filename));
+    } catch (e) {
+      console.error('[distill] Obsidian 同步失败(忽略):', e.message);
+    }
+  };
+  copyIfExists(SUPPLEMENTS, '我们的记忆', 'cyx-人设补充.md');
+  copyIfExists(INDEX_MD, '我们的记忆', '记忆索引.md');
+  copyIfExists(INDEX_JSON, '我们的记忆', '记忆索引-数据源.json');
+  copyIfExists(PERSONA, '我们的记忆', 'cyx-画像卡.md');
+  copyIfExists(path.join(MEMORY_DIR, 'cyx-environment.md'), '我们的记忆', 'cyx-时空环境.md');
+  copyIfExists(TECH_LOG, '技术档案', 'tech-log.md');
+  console.log('[distill] 已同步 distill 产物到 Obsidian');
+}
 
 // === 配置 ===
 const ARCHIVE_DAYS = 90;           // 超过此天数自动归档
@@ -1167,6 +1196,7 @@ ${recentLines}
   // 跳过无新事实的情况
   if (!facts || facts.trim() === '无新事实' || facts.trim() === '无') {
     console.log('[distill] 无新事实，跳过索引更新');
+    syncToObsidian();
     return;
   }
 
@@ -1175,6 +1205,7 @@ ${recentLines}
   const classifiedFacts = await classifyFacts(facts);
   if (classifiedFacts.length === 0) {
     console.log('[distill] 无可分类事实，跳过索引更新');
+    syncToObsidian();
     return;
   }
 
@@ -1187,6 +1218,7 @@ ${recentLines}
 
   if (accepted.length === 0) {
     console.log('[distill] 所有事实均为重复，跳过后续步骤');
+    syncToObsidian();
     return;
   }
 
@@ -1217,6 +1249,8 @@ ${recentLines}
     saveIndex(index);
     writeMarkdown(index);
   }
+
+  syncToObsidian();
 
   console.log(`[distill] 完成。runCount=${index.runCount}, 总条目=${Object.keys(index.entries).length}`);
 }
