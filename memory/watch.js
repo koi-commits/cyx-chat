@@ -128,11 +128,15 @@ function findAllLogs() {
 }
 
 // === 行解析（PMHQ 格式） ===
+// 转义感知文本片段（正则源码）：匹配"非引号非反斜杠字符，或任意转义序列（\n \r \\ \' 等）"
+// simpleRe 与 textRe 共用——以后改转义处理只需改这一处
+const ESC_TEXT = String.raw`(?:[^'\\]|\\.)*?`;
+
 function extractOutboundText(line) {
   if (!line.includes('send_private_msg')) return null;
 
   // 纯文本: message: '...'
-  const simpleRe = /message:\s*'((?:[^'\\]|\\')*?)'(?:\s*[,}])/;
+  const simpleRe = new RegExp(`message:\\s*'(${ESC_TEXT})'(?:\\s*[,}])`);
   const sm = line.match(simpleRe);
   if (sm) {
     const userMatch = line.match(/user_id:\s*(\d+)/);
@@ -148,7 +152,7 @@ function extractOutboundText(line) {
   if (!userMatch || userMatch[1] !== LZT_QQ) return null;
 
   const parts = [];
-  const textRe = /\{\s*type:\s*'text',\s*data:\s*\{\s*text:\s*'((?:[^'\\]|\\')*?)'\s*\}\s*\}/g;
+  const textRe = new RegExp(`\\{\\s*type:\\s*'text',\\s*data:\\s*\\{\\s*text:\\s*'(${ESC_TEXT})'\\s*\\}\\s*\\}`, 'g');
   let m;
   while ((m = textRe.exec(line)) !== null) {
     parts.push(m[1].replace(/\\'/g, "'").replace(/\\n/g, '\n'));
