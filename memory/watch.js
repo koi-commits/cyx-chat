@@ -219,7 +219,32 @@ function appendToLog(pair) {
   checkpoint.unDistilled++;
   const timeStr = now.toLocaleString('zh-CN', { timeZone: 'Asia/Shanghai' });
   console.log(`[watch] ${timeStr} — #${checkpoint.unDistilled} 已追加: lzt("${pair.lzt.slice(0, 20)}...") → cyx("${pair.cyx.slice(0, 20)}...")`);
+
+  // 同步到 Obsidian 知识库（best-effort，失败不影响主流程）
+  syncToObsidian();
+
   return true;
+}
+
+// === 同步对话日志到 Obsidian 知识库（best-effort，失败不影响主流程） ===
+const OBSIDIAN_VAULT_DIR = "D:/knowledge git";
+function syncToObsidian() {
+  try {
+    const targetDir = path.join(OBSIDIAN_VAULT_DIR, '时间线');
+    if (!fs.existsSync(targetDir)) fs.mkdirSync(targetDir, { recursive: true });
+    // 复制对话日志（快照，非链接——避免符号链接权限问题）
+    fs.copyFileSync(CONV_LOG, path.join(targetDir, '对话日志.md'));
+    // 同时同步 tech-log（若有）
+    const techLog = path.join(MEMORY_DIR, 'tech-log.md');
+    if (fs.existsSync(techLog)) {
+      const techDir = path.join(OBSIDIAN_VAULT_DIR, '技术档案');
+      if (!fs.existsSync(techDir)) fs.mkdirSync(techDir, { recursive: true });
+      fs.copyFileSync(techLog, path.join(techDir, 'tech-log.md'));
+    }
+  } catch (e) {
+    // 静默失败——Obsidian 同步是附加功能，绝不能因为它影响日志主流程
+    console.error('[watch] Obsidian 同步失败(忽略):', e.message);
+  }
 }
 
 // === 多文件扫描（checkpoint 驱动） ===
