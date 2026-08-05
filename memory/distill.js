@@ -224,6 +224,31 @@ function removeFromInvertedIndexes(index, id, entry) {
 }
 
 // ============================================================
+//  自动挂关联：根据新事实内容推断关联的记忆文件
+// ============================================================
+const RELATED_RULES = [
+  { keywords: ['Sakura', '绘梨衣', '告白', '爱你', '约定'], target: '[[cyx-画像卡]]' },
+  { keywords: ['画像卡', '身份声明', '称呼约定'], target: '[[cyx-画像卡]]' },
+  { keywords: ['修复', 'bug', '脚本', 'skill', 'Codex', 'Obsidian', 'GitHub', '配置', '代理'], target: '[[tech-log]]' },
+  { keywords: ['学习', '网课', '课程', '高数', 'C语言'], target: '[[tech-log]]' },
+  { keywords: ['谷歌账号', 'Gmail', 'Skinny卡', '验证码'], target: '[[谷歌账号档案]]' },
+  { keywords: ['我们聊', '那次对话', '说过的话'], target: '[[对话日志]]' },
+];
+
+function inferRelatedFiles(factsText) {
+  const targets = new Set();
+  for (const rule of RELATED_RULES) {
+    for (const kw of rule.keywords) {
+      if (factsText.includes(kw)) {
+        targets.add(rule.target);
+        break;
+      }
+    }
+  }
+  return [...targets];
+}
+
+// ============================================================
 //  分类（API + 启发式兜底）
 // ============================================================
 
@@ -1137,9 +1162,16 @@ ${recentLines}
       let supp = '';
       try { supp = fs.readFileSync(SUPPLEMENTS, 'utf8'); } catch (e) { /* 文件不存在 */ }
       supp += `\n---\n自动提取 · ${now}\n${facts}\n`;
+
+      // 自动挂关联：新事实涉及关键实体时，追加关联标注，让记忆网自动生长
+      const related = inferRelatedFiles(facts);
+      if (related.length > 0) {
+        supp += `\n> 🔗 相关记忆：${related.join(' · ')}\n`;
+      }
+
       fs.writeFileSync(SUPPLEMENTS + '.tmp', supp, 'utf8');
       fs.renameSync(SUPPLEMENTS + '.tmp', SUPPLEMENTS);
-      console.log(`[distill] 新事实已写入 → ${SUPPLEMENTS}`);
+      console.log(`[distill] 新事实已写入 → ${SUPPLEMENTS}${related.length > 0 ? `（关联: ${related.join(', ')}）` : ''}`);
     } else {
       console.log('[distill] 无新事实，跳过。');
     }
