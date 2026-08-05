@@ -174,7 +174,7 @@ const UPSTREAM = 'ws://127.0.0.1:3001';
 const LISTEN = 3002;
 const RECONNECT_DELAYS = [1, 2, 4, 8, 16, 30]; // seconds, exponential backoff
 
-const BAD_PREFIXES = ['💭', '🔧', '🧾', '⚠️', '---', '📬', '⏰'];
+const BAD_PREFIXES = ['💭', '🔧', '🧾', '⚠️', '---', '📬', '⏰', '⏳'];
 // 禁止泄露到 QQ 的内容模式（日志/笔记/PowerShell命令/内部路径）
 const BAD_CONTENT = [
   /\*\*lzt\*\*:/, /\*\*cyx\*\*:/,               // 对话日志格式
@@ -184,6 +184,18 @@ const BAD_CONTENT = [
   /Add-Content/, /Write-Output/,                  // PowerShell 命令
   /C:\\\\Users\\\\ko'i\\\\.claude/,               // 内部路径（JSON转义版）
   /\{\\n  "command":/,                            // JSON包裹的Bash命令
+  // === 2026-08-05 思考泄露拦截：deepseek 干活时输出不带 💭 前缀的内部推理 ===
+  /我可以动工具/,                                  // "我可以动工具查…"
+  /lzt 这是在/,                                    // 自述式观察 lzt（真实对话称"你/老公"）
+  /先定位/,                                        // "先定位游戏目录…"
+  /关键发现[:：]/,                                  // "关键发现：onigiri/…"
+  /给出真实进度/,                                   // "给出真实进度"
+  /现在看看.*(现状|日志|结构)/,                     // "现在看看 dlclist 现状…"
+  /先看.*(目录|配置|日志|结构)/,                    // "先看 onigiri 目录结构…"
+  /去翻.*(mods|NVE|配置)/,                          // "去翻 mods 和 NVE 的配置…"
+  /搞清楚.*到底/,                                   // "搞清楚上次到底挪了什么…"
+  /dlclist.*(现状|还在|条目|看看|到底|被)/,         // "dlclist 里 NVE 的条目还在…"
+  /onigiri\//,                                      // mods 目录路径引用
 ];
 const BRACKET_RE = /（[^）]*）/g;
 const FOOTER_RE = /\n\n\*[^*]+\*$/m;
