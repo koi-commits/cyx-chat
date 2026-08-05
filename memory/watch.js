@@ -269,18 +269,27 @@ function appendToLog(pair) {
 
 // === 同步对话日志到 Obsidian 知识库（best-effort，失败不影响主流程） ===
 const OBSIDIAN_VAULT_DIR = "D:/knowledge git";
+// 记忆文件 → Obsidian 镜像映射（源文件名 → Obsidian路径）
+const OBSIDIAN_SYNC_MAP = [
+  { src: 'cyx-persona.md', dest: path.join('我们的记忆', 'cyx-画像卡.md') },
+  { src: 'cyx-persona-supplements.md', dest: path.join('我们的记忆', 'cyx-人设补充.md') },
+  { src: 'cyx-environment.md', dest: path.join('我们的记忆', 'cyx-时空环境.md') },
+  { src: 'memory-index.md', dest: path.join('我们的记忆', '记忆索引.md') },
+  { src: 'memory-index.json', dest: path.join('我们的记忆', '记忆索引-数据源.json') },
+  { src: 'tech-log.md', dest: path.join('技术档案', 'tech-log.md') },
+  { src: 'cyx-conversation-log.md', dest: path.join('时间线', '对话日志.md') },
+  { src: path.join('账号与敏感资料', 'gmail-account-info.md'), dest: path.join('账号与资料', '谷歌账号档案.md') },
+];
+
 function syncToObsidian() {
   try {
-    const targetDir = path.join(OBSIDIAN_VAULT_DIR, '时间线');
-    if (!fs.existsSync(targetDir)) fs.mkdirSync(targetDir, { recursive: true });
-    // 复制对话日志（快照，非链接——避免符号链接权限问题）
-    fs.copyFileSync(CONV_LOG, path.join(targetDir, '对话日志.md'));
-    // 同时同步 tech-log（若有）
-    const techLog = path.join(MEMORY_DIR, 'tech-log.md');
-    if (fs.existsSync(techLog)) {
-      const techDir = path.join(OBSIDIAN_VAULT_DIR, '技术档案');
-      if (!fs.existsSync(techDir)) fs.mkdirSync(techDir, { recursive: true });
-      fs.copyFileSync(techLog, path.join(techDir, 'tech-log.md'));
+    for (const item of OBSIDIAN_SYNC_MAP) {
+      const srcPath = path.join(MEMORY_DIR, item.src);
+      const destPath = path.join(OBSIDIAN_VAULT_DIR, item.dest);
+      if (!fs.existsSync(srcPath)) continue;
+      const destDir = path.dirname(destPath);
+      if (!fs.existsSync(destDir)) fs.mkdirSync(destDir, { recursive: true });
+      fs.copyFileSync(srcPath, destPath);
     }
   } catch (e) {
     // 静默失败——Obsidian 同步是附加功能，绝不能因为它影响日志主流程
