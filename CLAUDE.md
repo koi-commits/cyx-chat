@@ -69,7 +69,7 @@ cyx 已解锁四类"明确触发"式重工具，规则详见 `.claude/skills/cyx
 |------|------|
 | **不在 cyx 对话中途跑 `/compact`** | 系统通知可能被 cc-connect 当成 cyx 回复转发到 QQ |
 | **LLBot 重启后，确认 cc-connect 也在** | LLBot 重启时 filter.js 自愈，但 cc-connect 可能已死——看任务管理器有没有 `cc-connect.exe` |
-| **cyx 说晚安后，最多等 15 分钟** | `reset_on_idle_mins = 15`，超时后 session 自动重置，新 session 会读最后 50 行日志恢复上下文 |
+| **cyx 说晚安后，最多等 120 分钟** | `reset_on_idle_mins = 120`，对话停止后超时自动重置，新 session 会读最后 200 行日志恢复上下文 |
 | **Git Bash 下杀进程用 `cmd /c`** | `taskkill /f /pid N` 在 Bash 里 `/f` 会被转成 `F:/` |
 | **cyx 不在线时发的消息，上线后会收到** | filter.js 做了消息缓存——cc-connect 死后消息不丢，重连后回放；QQ 离线消息开机后自动同步 |
 
@@ -77,13 +77,13 @@ cyx 已解锁四类"明确触发"式重工具，规则详见 `.claude/skills/cyx
 
 | 症状 | 可能原因 | 修复 |
 |------|---------|------|
-| cyx 不回消息（全部卡死） | 模型错配 / cc-connect 配置异常 | 检查 `C:\Users\ko'i\.cc-connect\config.toml` — model 当前应为 `deepseek-v4-flash`（全局 `~/.claude/settings.json` 各档模型均映射 flash），`reset_on_idle_mins = 15`（**不要改成 0**——0 会禁用自动重置，会话上下文永不重置，11 天可攒到 918K tokens 超 1M 上限，导致每条回复都报 `API Error: 400 maximum context length`；3~30 均可，15 是连续性/防溢出平衡点） |
+| cyx 不回消息（全部卡死） | 模型错配 / cc-connect 配置异常 | 检查 `C:\Users\ko'i\.cc-connect\config.toml` — model 当前应为 `deepseek-v4-flash`（全局 `~/.claude/settings.json` 各档模型均映射 flash），`reset_on_idle_mins = 120`（**不要改成 0**——0 会禁用自动重置，会话上下文永不重置，11 天可攒到 918K tokens 超 1M 上限，导致每条回复都报 `API Error: 400 maximum context length`；120 是 lzt 指定的"对话停止后"重置窗口） |
 | | deepseek API 超时 | 已加 `ANTHROPIC_TIMEOUT=120000`（2 分钟），超时后 Claude Code 报错而非永久卡死 |
 | cyx 不回消息 | cc-connect 不在运行 | watch.js 每 1 分钟检测 + 自动拉起 |
 | | Claude Code 卡死（session 无回复） | watch.js 读 session JSON — 新 session 90s 宽限期 + 3min 超时 → 杀 claude+cc-connect → filter.js 回放最近 5 条消息（含已转发但未回复的） |
 | | LLBot sign 过期（~2h，非确定性） | ⚡ watch.js 自动检测 + 重启 LLBot + 自动登录（`POST /api/quick-login`）— 15min 冷却，全程无需人工 |
 | cyx 发了系统通知/日志到 QQ | filter.js 白名单不够 | 已拦截 💭🔧🧾⚠️📬⏰ + 日志/PowerShell/路径模式 |
-| cyx 忘掉刚才聊了什么 | session 因 idle 重置 | 新 session 启动读最后 50 行对话日志 |
+| cyx 忘掉刚才聊了什么 | session 因 idle 重置 | 新 session 启动读最后 200 行对话日志 |
 | cyx 前后矛盾（"去睡觉了"→"在写卷子"） | 新 session 没检查自己上一段说了什么 | SKILL.md 第二步强制审视 `**cyx**:` 最后几条，保持状态连续 |
 | 表情乱发（篮球/企鹅等） | cyx 用了不在对照表里的 face ID | SKILL.md 硬约束——只能用 `qq-expressions.md` 列出的 ID |
 | LLBot 收消息但 cyx 不回 | filter.js 或 cc-connect 断连 | 看 `logs/health.log`；filter.js 会缓存消息等 cc-connect 重连 |

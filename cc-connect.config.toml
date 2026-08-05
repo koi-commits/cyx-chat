@@ -5,7 +5,7 @@
 # 不是运行中的活配置。改运行配置请直接改 ~/.cc-connect/config.toml。
 #
 # 关键参数：
-#   reset_on_idle_mins = 15  — 空闲 15 分钟自动换新 session（读最后 50 行日志恢复上下文）。
+#   reset_on_idle_mins = 120 — 对话停止后 120 分钟自动换新 session（新 session 读最后 200 行日志恢复上下文）。
 #                              不要改成 0！0 会禁用自动重置，会话上下文永不重置，
 #                              11 天可攒到 918K tokens 超 1M 上限，
 #                              导致每条回复都报 API Error: 400 maximum context length。
@@ -15,7 +15,7 @@ language = "zh"
 
 [[projects]]
 name = "cyx-chat"
-reset_on_idle_mins = 15
+reset_on_idle_mins = 120
 
 [projects.agent]
 type = "claudecode"
