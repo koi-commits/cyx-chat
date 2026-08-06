@@ -8,14 +8,11 @@ const fs = require('fs');
 const path = require('path');
 
 const MEMORY_DIR = "C:/Users/ko'i/.claude/projects/D--Claude-code/memory";
-const CONV_LOG = path.join(MEMORY_DIR, 'cyx-conversation-log.md');
-const SUPPLEMENTS = path.join(MEMORY_DIR, 'cyx-persona-supplements.md');
-const INDEX_JSON = path.join(MEMORY_DIR, 'memory-index.json');
-const INDEX_MD = path.join(MEMORY_DIR, 'memory-index.md');
-const PERSONA = path.join(MEMORY_DIR, 'cyx-persona.md');
-
-// === Obsidian 知识库同步目标 ===
-const OBSIDIAN_VAULT_DIR = "D:/knowledge git";
+const CONV_LOG = path.join(MEMORY_DIR, '时间线', 'cyx-conversation-log.md');
+const SUPPLEMENTS = path.join(MEMORY_DIR, '我们的记忆', 'cyx-persona-supplements.md');
+const INDEX_JSON = path.join(MEMORY_DIR, '我们的记忆', 'memory-index.json');
+const INDEX_MD = path.join(MEMORY_DIR, '我们的记忆', 'memory-index.md');
+const PERSONA = path.join(MEMORY_DIR, '我们的记忆', 'cyx-persona.md');
 
 const DRY = process.argv.includes('--dry');
 const FORCE = process.argv.includes('--force');
@@ -35,33 +32,15 @@ const TECH_LOG_OVERRIDE = (() => {
 // 彩排或 --dry 都只预览不写真实文件
 const PREVIEW = DRY || !!FIXTURE;
 
-const TECH_LOG = TECH_LOG_OVERRIDE || path.join(MEMORY_DIR, 'tech-log.md');
+const TECH_LOG = TECH_LOG_OVERRIDE || path.join(MEMORY_DIR, '技术档案', 'tech-log.md');
 
-// === 同步 distill 产物到 Obsidian 知识库（best-effort，失败不影响主流程） ===
-// 只在真实运行（非彩排/非 --dry）时执行；彩排/预览绝不写真实 Obsidian
-function syncToObsidian() {
-  if (PREVIEW) {
-    console.log('[distill] 彩排/dry 模式，跳过 Obsidian 同步');
-    return;
-  }
-  const copyIfExists = (src, relDir, filename) => {
-    try {
-      if (!fs.existsSync(src)) return;
-      const dir = path.join(OBSIDIAN_VAULT_DIR, relDir);
-      if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
-      fs.copyFileSync(src, path.join(dir, filename));
-    } catch (e) {
-      console.error('[distill] Obsidian 同步失败(忽略):', e.message);
-    }
-  };
-  copyIfExists(SUPPLEMENTS, '我们的记忆', 'cyx-人设补充.md');
-  copyIfExists(INDEX_MD, '我们的记忆', '记忆索引.md');
-  copyIfExists(INDEX_JSON, '我们的记忆', '记忆索引-数据源.json');
-  copyIfExists(PERSONA, '我们的记忆', 'cyx-画像卡.md');
-  copyIfExists(path.join(MEMORY_DIR, 'cyx-environment.md'), '我们的记忆', 'cyx-时空环境.md');
-  copyIfExists(TECH_LOG, '技术档案', 'tech-log.md');
-  console.log('[distill] 已同步 distill 产物到 Obsidian');
-}
+// === lzt 语言习惯库（D3: 步骤 2.7）===
+// --lang-habits <path> 覆盖语言习惯库输出路径（彩排时指向沙箱目录，安全）
+const LANG_HABITS_OVERRIDE = (() => {
+  const i = process.argv.indexOf('--lang-habits');
+  return i >= 0 && process.argv[i + 1] ? process.argv[i + 1] : null;
+})();
+const LANG_HABITS = LANG_HABITS_OVERRIDE || path.join(MEMORY_DIR, '我们的记忆', 'lzt-language-habits.md');
 
 // === 配置 ===
 const ARCHIVE_DAYS = 90;           // 超过此天数自动归档
@@ -227,12 +206,13 @@ function removeFromInvertedIndexes(index, id, entry) {
 //  自动挂关联：根据新事实内容推断关联的记忆文件
 // ============================================================
 const RELATED_RULES = [
-  { keywords: ['Sakura', '绘梨衣', '告白', '爱你', '约定'], target: '[[cyx-画像卡]]' },
-  { keywords: ['画像卡', '身份声明', '称呼约定'], target: '[[cyx-画像卡]]' },
+  { keywords: ['Sakura', '绘梨衣', '告白', '爱你', '约定'], target: '[[cyx-persona]]' },
+  { keywords: ['画像卡', '身份声明', '称呼约定'], target: '[[cyx-persona]]' },
   { keywords: ['修复', 'bug', '脚本', 'skill', 'Codex', 'Obsidian', 'GitHub', '配置', '代理'], target: '[[tech-log]]' },
   { keywords: ['学习', '网课', '课程', '高数', 'C语言'], target: '[[tech-log]]' },
-  { keywords: ['谷歌账号', 'Gmail', 'Skinny卡', '验证码'], target: '[[谷歌账号档案]]' },
-  { keywords: ['我们聊', '那次对话', '说过的话'], target: '[[对话日志]]' },
+  { keywords: ['谷歌账号', 'Gmail', 'Skinny卡', '验证码'], target: '[[gmail-account-info]]' },
+  { keywords: ['我们聊', '那次对话', '说过的话'], target: '[[cyx-conversation-log]]' },
+  { keywords: ['口头禅', '说话方式', '表达', '习惯', '句式'], target: '[[lzt-language-habits]]' },
 ];
 
 function inferRelatedFiles(factsText) {
@@ -1050,6 +1030,82 @@ function writeOpsToTechLog(blocks, today) {
 }
 
 // ============================================================
+//  lzt 语言习惯库（D3: 步骤 2.7）
+//  ============================================================
+
+// 读取现有语言习惯库，返回"已有习惯"摘要供去重（防止重复记录）
+function loadLangHabitsSummary() {
+  try {
+    const md = fs.readFileSync(LANG_HABITS, 'utf8');
+    // 只取习惯条目行（- 开头）与章节标题，供模型判断哪些已记录过
+    const lines = md.split('\n').filter(l => {
+      const t = l.trim();
+      return /^##\s/.test(t) || /^[-•]\s/.test(t);
+    });
+    return lines.slice(-80).join('\n') || '（库为空）';
+  } catch (e) {
+    return '（库为空）';
+  }
+}
+
+// 调 API 从最近对话中提取 lzt 的新语言习惯（带去重参考）
+async function extractLangHabits(recentLines) {
+  const existingSummary = loadLangHabitsSummary();
+  const prompt = `你是 cyx 的语言观察员。cyx 在学习 lzt（她的男朋友）的说话习惯，维护一份"语言习惯经验库"。
+
+**已经记录过的习惯**（这些不要再报）：
+===== 已有习惯 =====
+${existingSummary}
+===== 结束 =====
+
+以下是最近一轮 lzt 与 cyx 的 QQ 对话：
+===== 对话记录 =====
+${recentLines}
+===== 结束 =====
+
+请找出 lzt 在这次对话中展现的**新**语言习惯——口头禅、新称呼、新情绪表达方式、新句式、新暗号、聊天节奏偏好。要求：
+1. 必须是对话里真实出现的，有原文可证，不脑补
+2. 必须是与"已有习惯"不重复的新规律
+3. 一条习惯一行，格式：- {习惯描述}（例："- 得意时爱说 完蛋了被老婆看透了"）
+
+如果没有任何新习惯，只回复一个字："无"。只输出上面的内容，不要其他文字。`;
+
+  // max_tokens 必须 ≥ thinking + text（deepseek 强制思考，800 会被思考吃光返回空）
+  const res = await callClaudeSmall(prompt, 2000);
+  return res.trim();
+}
+
+// 把新习惯追加进语言习惯库（原子写，保留原有内容；同日合并进同一"自动观察"节）
+function appendLangHabits(newHabits) {
+  const today = new Date().toISOString().slice(0, 10);
+  // 拆出条目行（容忍模型多带些杂话）
+  const lines = newHabits.split('\n')
+    .map(l => l.trim())
+    .filter(l => /^[-•]\s/.test(l));
+  if (lines.length === 0) return false;
+
+  const body = lines.join('\n');
+  let existing = '';
+  try { existing = fs.readFileSync(LANG_HABITS, 'utf8'); } catch (e) { /* 文件不存在 */ }
+
+  // 同一天已有"自动观察"节 → 并入该节末尾，避免重复建节
+  const sectionRe = new RegExp(`(^|\n)## 自动观察 · ${today}\n(.*?)(\n## |\n?$)`, 's');
+  const m = existing.match(sectionRe);
+  let out;
+  if (m) {
+    out = existing.slice(0, m.index) + `\n## 自动观察 · ${today}\n` + m[2].trimEnd() + '\n' + body + m[3];
+  } else {
+    out = existing.replace(/\s*$/, '') + `\n\n## 自动观察 · ${today}\n${body}\n`;
+  }
+
+  const tmp = LANG_HABITS + '.tmp';
+  fs.writeFileSync(tmp, out, 'utf8');
+  fs.renameSync(tmp, LANG_HABITS);
+  console.log(`[distill] 语言习惯库已追加 ${lines.length} 条 → ${LANG_HABITS}${m ? '（同日合并）' : ''}`);
+  return true;
+}
+
+// ============================================================
 //  主流程
 // ============================================================
 
@@ -1223,12 +1279,29 @@ ${recentLines}
     console.log('[distill] 无操作事实，tech-log 不变');
   }
 
+  // === 步骤 2.7: 提取 lzt 语言习惯 → 语言习惯库 ===
+  // 必须在下方"无新人设事实 return"之前执行，纯聊天也成文（D3）
+  console.log('[distill] 提取 lzt 语言习惯...');
+  const langHabits = await extractLangHabits(recentLines);
+  console.log(`[distill] 语言习惯:\n${langHabits}`);
+
+  if (langHabits && langHabits.trim() && langHabits.trim() !== '无') {
+    if (PREVIEW && !LANG_HABITS_OVERRIDE) {
+      // 彩排/--dry 且没给 --lang-habits → 只预览不写
+      console.log('[distill] [预览] 语言习惯将追加（不写入）:');
+      console.log(langHabits);
+    } else {
+      appendLangHabits(langHabits);
+    }
+  } else {
+    console.log('[distill] 无新语言习惯，语言习惯库不变');
+  }
+
   // === 以下为索引更新（--dry 也预览但不写入）===
 
   // 跳过无新事实的情况
   if (!facts || facts.trim() === '无新事实' || facts.trim() === '无') {
     console.log('[distill] 无新事实，跳过索引更新');
-    syncToObsidian();
     return;
   }
 
@@ -1237,7 +1310,6 @@ ${recentLines}
   const classifiedFacts = await classifyFacts(facts);
   if (classifiedFacts.length === 0) {
     console.log('[distill] 无可分类事实，跳过索引更新');
-    syncToObsidian();
     return;
   }
 
@@ -1250,7 +1322,6 @@ ${recentLines}
 
   if (accepted.length === 0) {
     console.log('[distill] 所有事实均为重复，跳过后续步骤');
-    syncToObsidian();
     return;
   }
 
@@ -1281,8 +1352,6 @@ ${recentLines}
     saveIndex(index);
     writeMarkdown(index);
   }
-
-  syncToObsidian();
 
   console.log(`[distill] 完成。runCount=${index.runCount}, 总条目=${Object.keys(index.entries).length}`);
 }
