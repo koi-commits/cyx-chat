@@ -14,6 +14,7 @@ process.on('exit', () => { try { fs.unlinkSync(PID_FILE); } catch {} });
 // 加载 QQ 小黄脸 face ID → 名称映射
 const FACE_MAP_PATH = path.join(__dirname, 'face-map.json');
 let FACE_MAP = new Map();
+let FACE_NAME_TO_ID = new Map();
 try {
   const faceData = JSON.parse(fs.readFileSync(FACE_MAP_PATH, 'utf8'));
   for (const [id, name] of Object.entries(faceData)) {
@@ -238,6 +239,43 @@ const UNICODE_TO_FACE = new Map([
   ['👀', '269'], // 暗中观察
 ]);
 
+// 构建名称 → face ID 反向映射（出站兜底用，容忍模型写成 [表情:名称] 格式）
+// face-map.json 里同名存在新旧两套编号（撇嘴=1/101、爱心=66/166…），
+// 以 SKILL 对照表（references/qq-expressions.md）+ UNICODE_TO_FACE 已验证 id 为准，
+// 冲突时优先覆盖为验证 id。face-map.json 是入站 id→名称，出站反过来用会踩到旧编号。
+const VERIFIED_FACE_IDS = new Set([
+  // 开心/笑
+  113, 182, 120, 144, 128,
+  // 傲娇/嫌弃
+  122, 102, 103, 123, 101,
+  // 害羞/撒娇
+  106, 264, 149, 222, 109, 305,
+  // 生气/难过
+  111, 150, 117, 110,
+  // 鼓励/暖心
+  66, 76, 130, 319, 118,
+  // 日常
+  124, 132, 114, 140, 125, 108, 271, 269, 299,
+]);
+FACE_NAME_TO_ID = new Map();
+for (const [id, name] of FACE_MAP) {
+  if (!FACE_NAME_TO_ID.has(name) || VERIFIED_FACE_IDS.has(Number(id))) {
+    FACE_NAME_TO_ID.set(name, id);
+  }
+}
+// 名称别名：face-map 里"亲亲"是旧编号 52，SKILL 规定用 109（左亲亲）
+FACE_NAME_TO_ID.set('亲亲', '109');
+// 常见口语名称补全——face-map.json 没有收录但模型/入站描述可能出现的词
+// （咧嘴笑/大笑 = 呲牙 113，翻白眼 = 白眼 122）
+const FACE_NAME_ALIASES = {
+  '咧嘴笑': '113',   // 呲牙
+  '大笑': '113',     // 呲牙
+  '翻白眼': '122',   // 白眼
+};
+for (const [name, id] of Object.entries(FACE_NAME_ALIASES)) {
+  FACE_NAME_TO_ID.set(name, id);
+}
+
 // 把消息中的 Unicode emoji 替换为 [CQ:face,id=N] 格式
 function convertUnicodeEmoji(text) {
   let converted = text;
@@ -250,6 +288,27 @@ function convertUnicodeEmoji(text) {
   }
   if (count > 0) {
     console.log(`[filter] unicode→CQ: ${count} emoji types converted`);
+  }
+  return converted;
+}
+
+// 把 [表情:名称] 格式替换为 [CQ:face,id=N]（模型偶尔用入站描述格式说出站表情，兜底转换）
+const EXPRESSION_NAME_RE = /\[表情[:：]([^\]]+)\]/g;
+function convertExpressionNames(text) {
+  let converted = text;
+  let count = 0;
+  EXPRESSION_NAME_RE.lastIndex = 0;
+  converted = converted.replace(EXPRESSION_NAME_RE, (match, name) => {
+    const nameTrimmed = name.trim();
+    const faceId = FACE_NAME_TO_ID.get(nameTrimmed);
+    if (faceId) {
+      count++;
+      return `[CQ:face,id=${faceId}]`;
+    }
+    return match;
+  });
+  if (count > 0) {
+    console.log(`[filter] expression-name→CQ: ${count} faces converted`);
   }
   return converted;
 }
@@ -770,6 +829,8 @@ function processOutbound(raw, cc) {
       // Unicode emoji → CQ face 安全网（模型经常忽略 CQ 码规则，输出 Unicode emoji）
       if (typeof msg.params.message === 'string' && msg.params.message.length > 0) {
         msg.params.message = convertUnicodeEmoji(msg.params.message);
+        // [表情:名称] → [CQ:face,id=N] 兜底（模型偶尔用入站描述格式说出站表情）
+        msg.params.message = convertExpressionNames(msg.params.message);
       }
 
       // 贴纸处理：收集 image file 路径（别名 + 自然语言），直接从文本中移除标记

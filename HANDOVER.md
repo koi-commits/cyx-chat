@@ -218,10 +218,10 @@ QQ 上 Unicode emoji（😂😏💤😘）渲染不一致，而且不是 QQ 小�
 | `cyx-chat\CLAUDE.md` | 项目级指令+故障速查 | ✅ 已更新 |
 | `C:\Users\ko'i\.cc-connect\config.toml` | cc-connect 配置 | 未改 |
 | `C:\Users\ko'i\.cc-connect\sessions\cyx-chat_b2fc2b4d.json` | cc-connect session 状态 | ⚠️ 曾被损坏，已清理重建 |
-| `C:\Users\ko'i\.claude\projects\D--Claude-code\memory\cyx-persona.md` | cyx 核心画像（只读） | 勿改 |
-| `C:\Users\ko'i\.claude\projects\D--Claude-code\memory\cyx-environment.md` | cyx 时空环境 | 需手动更新日期 |
-| `C:\Users\ko'i\.claude\projects\D--Claude-code\memory\cyx-conversation-log.md` | 对话日志（watch.js自动写） | 自动 |
-| `C:\Users\ko'i\.claude\projects\D--Claude-code\memory\cyx-persona-supplements.md` | 人设变化（distill.js自动写） | 自动 |
+| `C:\Users\ko'i\.claude\projects\D--Claude-code\memory\我们的记忆\cyx-persona.md` | cyx 核心画像（只读） | 勿改 |
+| `C:\Users\ko'i\.claude\projects\D--Claude-code\memory\我们的记忆\cyx-environment.md` | cyx 时空环境 | 需手动更新日期 |
+| `C:\Users\ko'i\.claude\projects\D--Claude-code\memory\时间线\cyx-conversation-log.md` | 对话日志（watch.js自动写） | 自动 |
+| `C:\Users\ko'i\.claude\projects\D--Claude-code\memory\我们的记忆\cyx-persona-supplements.md` | 人设变化（distill.js自动写） | 自动 |
 
 ---
 
@@ -245,7 +245,7 @@ taskkill /f /im QQ.exe
 ### 监控
 - 健康日志: `cyx-chat\logs\health.log`（watch.js 每 1 分钟写入）
 - LLBot 日志: `D:\LLBot\bin\llbot\data\logs\llbot-*.log`
-- 对话日志: `C:\Users\ko'i\.claude\projects\D--Claude-code\memory\cyx-conversation-log.md`
+- 对话日志: `C:\Users\ko'i\.claude\projects\D--Claude-code\memory\时间线\cyx-conversation-log.md`
 
 ### LLBot session 过期
 唯一需要人工介入的情况：cyx-llbot 窗口弹出扫码 → 用 cyx QQ 号的手机扫码。

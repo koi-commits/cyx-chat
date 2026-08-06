@@ -34,31 +34,23 @@
 
 ## 三、记忆 / 画像卡 / 日志（全局 memory 目录）
 
-统一在 `C:\Users\ko'i\.claude\projects\D--Claude-code\memory\`：
+统一在 `C:\Users\ko'i\.claude\projects\D--Claude-code\memory\`（2026-08-06 起按分类子目录组织，并作为 Obsidian 仓库直接打开）：
 
 | 文件 | 写入者 | 用途 |
 |------|--------|------|
-| **cyx-conversation-log.md** | watch.js 追加 | 对话原文（真相源，~1.2MB） |
-| **cyx-persona.md** | 只读 | 核心画像卡（7-24，不得改） |
-| **cyx-persona-supplements.md** | distill.js | 长期人设变化 |
-| **cyx-environment.md** | 只读 | 时空规则 |
-| **memory-index.json** | distill.js | 结构化记忆索引（原子写） |
-| **memory-index.md** | distill.js | 人类可读索引 |
-| **tech-log.md** | distill.js 步骤2.5 | 技术操作档案 |
-| MEMORY.md / persona-card-immutability.md / qq-chat-exporter-full-mode.md | 手动 | 索引 / 只读规则 / 导出记录 |
+| **`时间线\cyx-conversation-log.md`** | watch.js 追加 | 对话原文（真相源，~1.2MB） |
+| **`我们的记忆\cyx-persona.md`** | 只读 | 核心画像卡（7-24，不得改） |
+| **`我们的记忆\cyx-persona-supplements.md`** | distill.js | 长期人设变化 |
+| **`我们的记忆\cyx-environment.md`** | 只读 | 时空规则 |
+| **`我们的记忆\memory-index.json`** | distill.js | 结构化记忆索引（原子写） |
+| **`我们的记忆\memory-index.md`** | distill.js | 人类可读索引 |
+| **`技术档案\tech-log.md`** | distill.js 步骤2.5 | 技术操作档案 |
+| MEMORY.md / persona-card-immutability.md | 手动 | 索引 / 只读规则 |
+| `技术笔记\` | 手动 | 技术笔记（写作技法库 2026-08-06 迁出 → skill `~/.claude/skills/xiaoqiang-写作/`） |
 
-## 四、Obsidian 知识库（`D:\knowledge git`，git 仓库）
+## 四、Obsidian 知识库（记忆目录本身即仓库）
 
-| 目录 / 文件 | 内容 | 同步来源 |
-|------------|------|---------|
-| `时间线\对话日志.md` | 对话日志镜像 | watch.js 实时 |
-| `技术档案\tech-log.md` | 技术档案镜像 | watch + distill |
-| `我们的记忆\cyx-画像卡.md` | 画像卡 | distill 写后 |
-| `我们的记忆\cyx-人设补充.md` | 人设补充 | distill 写后 |
-| `我们的记忆\记忆索引.md` + `-数据源.json` | 记忆索引 | distill 写后 |
-| `我们的记忆\cyx-时空环境.md` | 时空规则 | distill 写后 |
-| `账号与资料\谷歌账号档案.md` | 账号资料 | 手动 |
-| `收件箱\` `未来计划\` | 空 | — |
+2026-08-06 起：`C:\Users\ko'i\.claude\projects\D--Claude-code\memory\` **直接作为 Obsidian 仓库打开**（obsidian.json 指向该路径），不再有 `D:\knowledge git` 副本，watch.js/distill.js 的 `syncToObsidian()` 复制逻辑已删除。旧 `D:\knowledge git` 仓库保留作历史存档但不再更新。
 
 ## 五、运行日志（`D:\Claude code\cyx-chat\logs\`）
 
@@ -90,16 +82,16 @@ LLBot 原始日志：`D:\LLBot\bin\llbot\data\logs\llbot-*.log`（按启动时�
 
 | 层 | 机制 | 内容 | 频率/触发 |
 |----|------|------|----------|
-| **1. obsidian-git 自动备份** | `D:\knowledge git` 的 Obsidian `obsidian-git` 插件 | **所有 Obsidian 文件**（对话日志/人设/索引/画像卡/时空/tech-log）→ commit `vault backup: 时间戳` → push 到 GitHub `koi-commits/hiyori-and-sakura` | 每 ~10-30 分钟自动 |
-| **2. watch.js 实时同步** | `syncToObsidian()` | 对话日志 → `时间线\对话日志.md`；tech-log → `技术档案\tech-log.md` | 每次追加对话后 |
-| **3. distill.js 写后同步** | `syncToObsidian()` | 人设补充/记忆索引(+json)/画像卡/时空/tech-log → Obsidian | 每次提炼完（彩排/--dry 跳过） |
+| **1. obsidian-git 自动备份** | 记忆目录 vault 的 Obsidian `obsidian-git` 插件 | 记忆目录全部文件 → commit `vault backup: 时间戳` → push 到 GitHub `koi-commits/cyx-memory` | 每 ~5-30 分钟自动 |
+| **2. watch.js 实时同步** | ~~`syncToObsidian()`~~（2026-08-06 已删除） | 不再复制到 Obsidian（记忆目录即仓库） | — |
+| **3. distill.js 写后同步** | ~~`syncToObsidian()`~~（2026-08-06 已删除） | 不再复制到 Obsidian | — |
 | **4. 原子写入** | 所有写文件 `tmp → rename` | 防写一半崩溃 | watch/distill 每次写 |
 
 ## 🅱️ 手动 / 历史快照
 
 | 备份 | 位置 | 时间 |
 |------|------|------|
-| 对话日志 .bak ×4 | `memory\` 目录下 `cyx-conversation-log*.bak*` | 08-04 修复期间 |
+| 对话日志 .bak ×4 | `memory\备份\` 目录下 `cyx-conversation-log*.bak*` | 08-04 修复期间 |
 | 全量快照 | `cyx-chat\memory\backup-20260803\`（code/ + data/） | 08-03 |
 | 迁移前快照 | `memory\backup-20260803-pre-migration\data\` | 08-03 |
 | 能力扩展备份 | `cyx-chat\.claude\backup-cyx-capabilities-20260803\` | 08-03 |

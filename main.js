@@ -12,10 +12,10 @@ const MEMORY_DIR = path.join(
   process.env.USERPROFILE || process.env.HOME,
   '.claude', 'projects', 'D--Claude-code', 'memory'
 );
-const PERSONA_FILE = path.join(MEMORY_DIR, 'cyx-persona.md');
-const CONVERSATION_LOG_FILE = path.join(MEMORY_DIR, 'cyx-conversation-log.md');
-const PERSONA_SUPPLEMENTS_FILE = path.join(MEMORY_DIR, 'cyx-persona-supplements.md');
-const ENVIRONMENT_FILE = path.join(MEMORY_DIR, 'cyx-environment.md');
+const PERSONA_FILE = path.join(MEMORY_DIR, '我们的记忆', 'cyx-persona.md');
+const CONVERSATION_LOG_FILE = path.join(MEMORY_DIR, '时间线', 'cyx-conversation-log.md');
+const PERSONA_SUPPLEMENTS_FILE = path.join(MEMORY_DIR, '我们的记忆', 'cyx-persona-supplements.md');
+const ENVIRONMENT_FILE = path.join(MEMORY_DIR, '我们的记忆', 'cyx-environment.md');
 
 // ── Window ──
 let mainWindow;

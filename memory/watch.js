@@ -39,7 +39,7 @@ function releaseLock() {
 // === 配置 ===
 const LOG_DIRS = ['D:/LLBot/bin/llbot/data/logs', 'D:/LLBot/data/logs'];
 const MEMORY_DIR = "C:/Users/ko'i/.claude/projects/D--Claude-code/memory";
-const CONV_LOG = path.join(MEMORY_DIR, 'cyx-conversation-log.md');
+const CONV_LOG = path.join(MEMORY_DIR, '时间线', 'cyx-conversation-log.md');
 const CHECKPOINT = path.join(__dirname, '..', 'logs', 'watch-checkpoint.json');
 const LZT_QQ = '2677900455';
 const CYX_QQ = '3981196346';
@@ -261,40 +261,7 @@ function appendToLog(pair) {
   const timeStr = now.toLocaleString('zh-CN', { timeZone: 'Asia/Shanghai' });
   console.log(`[watch] ${timeStr} — #${checkpoint.unDistilled} 已追加: lzt("${pair.lzt.slice(0, 20)}...") → cyx("${pair.cyx.slice(0, 20)}...")`);
 
-  // 同步到 Obsidian 知识库（best-effort，失败不影响主流程）
-  syncToObsidian();
-
   return true;
-}
-
-// === 同步对话日志到 Obsidian 知识库（best-effort，失败不影响主流程） ===
-const OBSIDIAN_VAULT_DIR = "D:/knowledge git";
-// 记忆文件 → Obsidian 镜像映射（源文件名 → Obsidian路径）
-const OBSIDIAN_SYNC_MAP = [
-  { src: 'cyx-persona.md', dest: path.join('我们的记忆', 'cyx-画像卡.md') },
-  { src: 'cyx-persona-supplements.md', dest: path.join('我们的记忆', 'cyx-人设补充.md') },
-  { src: 'cyx-environment.md', dest: path.join('我们的记忆', 'cyx-时空环境.md') },
-  { src: 'memory-index.md', dest: path.join('我们的记忆', '记忆索引.md') },
-  { src: 'memory-index.json', dest: path.join('我们的记忆', '记忆索引-数据源.json') },
-  { src: 'tech-log.md', dest: path.join('技术档案', 'tech-log.md') },
-  { src: 'cyx-conversation-log.md', dest: path.join('时间线', '对话日志.md') },
-  { src: path.join('账号与敏感资料', 'gmail-account-info.md'), dest: path.join('账号与资料', '谷歌账号档案.md') },
-];
-
-function syncToObsidian() {
-  try {
-    for (const item of OBSIDIAN_SYNC_MAP) {
-      const srcPath = path.join(MEMORY_DIR, item.src);
-      const destPath = path.join(OBSIDIAN_VAULT_DIR, item.dest);
-      if (!fs.existsSync(srcPath)) continue;
-      const destDir = path.dirname(destPath);
-      if (!fs.existsSync(destDir)) fs.mkdirSync(destDir, { recursive: true });
-      fs.copyFileSync(srcPath, destPath);
-    }
-  } catch (e) {
-    // 静默失败——Obsidian 同步是附加功能，绝不能因为它影响日志主流程
-    console.error('[watch] Obsidian 同步失败(忽略):', e.message);
-  }
 }
 
 // === 多文件扫描（checkpoint 驱动） ===
