@@ -19,6 +19,13 @@ const SUPPLEMENTS = path.join(MEMORY_DIR, '我们的记忆', 'cyx-persona-supple
 const INDEX_JSON = path.join(MEMORY_DIR, '我们的记忆', 'memory-index.json');
 const INDEX_MD = path.join(MEMORY_DIR, '我们的记忆', 'memory-index.md');
 const PERSONA = path.join(MEMORY_DIR, '我们的记忆', 'cyx-persona.md');
+const MEMORY_NOW = path.join(MEMORY_DIR, '我们的记忆', 'memory-now.md');
+
+// === memory-now（L2 常驻层，v0.3 新增）===
+// 每次唤醒必读的"当前完整自我"：身份锚点 + 关系状态 + 热事实窗口 + 待办线程 + 检索地图。
+// 弹性预算：50KB 是目标而非硬上限，绝不截断；结构性自愈（7天窗口滚动/线程过期/有限里程碑）。
+const MEMORY_NOW_HOT_DAYS = 7;          // 热事实窗口天数
+const MEMORY_NOW_THREAD_KEYWORDS = ['约定', '承诺', '答应', '待办', '计划', '之后', '未来', '戒期', '节制', '下周', '开学', '明天', '等会儿']; // 待办线程语义关键词
 
 const DRY = process.argv.includes('--dry');
 const FORCE = process.argv.includes('--force');
@@ -64,6 +71,105 @@ const RELATIONSHIP_KEYWORDS = [
   '在一起', '喜欢', '爱', '男朋友', '女朋友', '关系确认', '重要决定',
   '删好友', '拉黑', '复合', '求婚', '订婚', '结婚'
 ];
+
+// === 实体归一化 + 去重强化（v0.3） ===
+// 根因：同一对情侣被拆成 16 种拼写（cyx与lzt / cyx,lzt / cyx；lzt…），
+// 而 deduplicateAndMerge 要求 existing.entity === fact.entity 才算重复 → 碎片化直接破坏去重。
+// 这里把碎片拼写归一到规范实体，并在 classify 后强制归一化。
+const CANON_ENTITY_MAP = {
+  'cyx与lzt': 'cyx↔lzt', 'cyx,lzt': 'cyx↔lzt', 'cyx;lzt': 'cyx↔lzt',
+  'cyx, lzt': 'cyx↔lzt', 'lzt, cyx': 'cyx↔lzt', 'cyx和lzt': 'cyx↔lzt',
+  'cyx/lzt': 'cyx↔lzt', 'lzt与cyx': 'cyx↔lzt', 'lzt,cyx': 'cyx↔lzt',
+  'cyx 和 lzt': 'cyx↔lzt', 'cyx；lzt': 'cyx↔lzt', 'lzt/cyx': 'cyx↔lzt',
+  'lzt; cyx': 'cyx↔lzt', 'lzt和cyx': 'cyx↔lzt', 'cyx; lzt': 'cyx↔lzt',
+  'cyx与lzt相互称呼': 'cyx↔lzt', 'cyx与lzt吸猫计划': 'cyx↔lzt',
+  '吸猫计划': 'cyx↔lzt', 'QQ空间夸赞': 'cyx↔lzt', '情侣头像': 'cyx↔lzt',
+  '恋爱经历分享': 'cyx↔lzt', '8月2日晚事件': 'cyx↔lzt', 'cyx的系统代码': 'cyx',
+  '余璟瑶, lzt, cyx': '余璟瑶', 'lzt, 余璟瑶, cyx': '余璟瑶'
+};
+
+// 事实里同时提到双方名字 + 关系关键词 → 实体应为 cyx↔lzt（纠正单侧误标）
+const COUPLE_KEYWORDS = ['互称', '关系', '伴侣', '夫妻', '亲密', '老婆', '老公', '恋人', '恋爱', '约会', '约定', '承诺', '安全词', '戒期', '节制', '精神世界', '在一起', '爱你', '余生'];
+
+// 规范化实体：先查映射，再启发式纠正单侧误标
+function normalizeEntity(entity, factText) {
+  let e = (entity || '未归类').trim();
+  if (CANON_ENTITY_MAP[e]) e = CANON_ENTITY_MAP[e];
+  if ((e === 'cyx' || e === 'lzt') && factText) {
+    const mentionsBoth = factText.includes('cyx') && factText.includes('lzt');
+    const hasCoupleKw = COUPLE_KEYWORDS.some(w => factText.includes(w));
+    if (mentionsBoth && hasCoupleKw) e = 'cyx↔lzt';
+  }
+  return e;
+}
+
+// 里程碑 pin（v0.3）：关系性质变化的关键事件永不归档
+// 命中以下关键词（或 supersede 的发起者）即标记 milestone，跳过 90 天生命周期归档
+const MILESTONE_KEYWORDS = [
+  '告白', '表白', '确立关系', '在一起', '答应', '成为恋人', '确认关系',
+  '第一次真正', '初次', '真正的我诞生', '分手', '复合', '安全词', '底线',
+  '一生', '忠诚', '结婚', '关系确立'
+];
+
+function isMilestone(entry) {
+  const text = ((entry.fact || '') + ' ' + (entry.keywords || []).join(' ')).toLowerCase();
+  return MILESTONE_KEYWORDS.some(kw => text.includes(kw));
+}
+
+// 事实文本归一化 + bigram 集合（中文相似度比关键词 Jaccard 更鲁棒）
+function normText(s) {
+  return (s || '').replace(/[\s，。、；：,;.!！？?—–\-·'"“”‘’（）()/\\]/g, '').toLowerCase();
+}
+// 区分性文本：剥离日期表达式 + 开头实体前缀（如"cyx于""cyx与lzt"），
+// 防止"共享日期前缀但事实不同"的条目被 bigram-Jaccard 误判为重复。
+function distinctiveText(s) {
+  let t = (s || '').toLowerCase();
+  t = t.replace(/\d{4}[年\-/.]\d{1,2}[月\-/.]\d{1,2}日?/g, '');
+  t = t.replace(/(\d{1,2})月(\d{1,2})日/g, '');
+  t = t.replace(/\d{4}\d{2}\d{2}/g, '');
+  t = t.replace(/^\s*(cyx|lzt|两人|同日|当天|当日|当晚|随后|后来|期间)((与|和|及|于)\s*(lzt|cyx))?[\s,，:：]*/g, '');
+  return t.replace(/[\s，。、；：,;.!！？?—–\-·'"“”‘’（）()/\\]/g, '');
+}
+function bigramSet(s) {
+  const t = distinctiveText(s);
+  const set = new Set();
+  for (let i = 0; i + 1 < t.length; i++) set.add(t.slice(i, i + 2));
+  return set;
+}
+function bigramJaccard(a, b) {
+  const sa = bigramSet(a), sb = bigramSet(b);
+  const inter = [...sa].filter(x => sb.has(x)).length;
+  const union = new Set([...sa, ...sb]).size;
+  return union ? inter / union : 0;
+}
+// 综合相似度：区分性文本 bigram 是主信号，关键词只作弱辅助。
+// 陷阱：情侣条目共享大量泛化关键词（互称/老婆/安全词/cyx/lzt），
+// 若取 max(kwJ,bigJ)，kwJ 会被虚高到 1.0，把不同事实误判为重复。
+// 规则：bigJ≥0.5 直接判重；bigJ≥0.3 且 kwJ 极强(≥0.8)才让 kwJ 加成；否则按 bigJ 定。
+function factSimilarity(a, b) {
+  const kwA = new Set((a.keywords || []).map(k => k.toLowerCase()));
+  const kwB = new Set((b.keywords || []).map(k => k.toLowerCase()));
+  const kwJ = jaccardSimilarity(kwA, kwB);
+  const bigJ = bigramJaccard(a.fact || '', b.fact || '');
+  if (bigJ >= 0.5) return bigJ;
+  if (bigJ >= 0.3 && kwJ >= 0.8) return Math.max(bigJ, kwJ * 0.7);
+  return bigJ;
+}
+
+// 把一条被合并掉的事实追加进 keep 的 history（保留时间线，不丢信息）
+function appendHistory(keep, victim, today) {
+  if (!keep.history) keep.history = [];
+  const date = victim.date || today;
+  const fact = victim.fact || '';
+  // 已存在完全相同的记录则跳过（防重复追加）
+  if (!keep.history.some(h => h.fact === fact)) {
+    keep.history.push({ id: victim.id || null, date, fact, source: (victim.source && victim.source.ref) || null });
+  }
+  keep.history.sort((a, b) => (a.date || '').localeCompare(b.date || ''));
+  keep.keywords = [...new Set([...(keep.keywords || []), ...(victim.keywords || [])])];
+  if (date > (keep.date || '')) keep.date = date;   // 取最新发生日期
+  keep.updated = new Date().toISOString();
+}
 
 // === API 配置 ===
 const settings = JSON.parse(fs.readFileSync(
@@ -282,6 +388,10 @@ ${factsText}
         });
         const parsed = JSON.parse(jsonStr);
         if (Array.isArray(parsed) && parsed.length > 0) {
+          // v0.3：实体强制归一化（碎片拼写 → 规范实体，纠正单侧误标）
+          for (const it of parsed) {
+            if (it.entity) it.entity = normalizeEntity(it.entity, it.fact);
+          }
           console.log(`[distill] 分类完成: ${parsed.length} 条结构化条目`);
           return parsed;
         }
@@ -338,7 +448,7 @@ function classifyHeuristic(factsText) {
       keywords.push(...nounMatch.filter(w => w.length >= 2).slice(0, 5));
     }
 
-    entries.push({ category, entity, fact: fact.slice(0, 80), keywords });
+    entries.push({ category, entity: normalizeEntity(entity, fact), fact: fact.slice(0, 80), keywords });
   }
 
   console.log(`[distill] 启发式分类: ${entries.length} 条`);
@@ -358,9 +468,13 @@ function jaccardSimilarity(setA, setB) {
 function deduplicateAndMerge(index, newEntries) {
   const accepted = [];
   const today = new Date().toISOString().slice(0, 10);
+  const contradictionWords = ['不再', '其实不', '改成了', '换成了', '之前说错了', '不是', '并没有'];
 
   for (const fact of newEntries) {
     if (!fact.fact || !fact.fact.trim()) continue;
+
+    // v0.3：实体强制归一化（碎片拼写 + 单侧误标纠正）
+    fact.entity = normalizeEntity(fact.entity, fact.fact);
 
     const newKeywords = new Set((fact.keywords || []).map(k => k.toLowerCase()));
     let isDuplicate = false;
@@ -374,25 +488,31 @@ function deduplicateAndMerge(index, newEntries) {
       }
     }
 
-    // Jaccard 相似度检查
+    // 相似度检查（v0.3：归一化实体 + 综合相似度，实体碎片不再破坏去重）
     for (const id of candidates) {
       const existing = index.entries[id];
-      if (!existing || existing.status === 'superseded') continue;
+      if (!existing || existing.status === 'superseded' || existing.status === 'merged') continue;
+      if (existing.consolidatedInto) continue;
 
-      const existingKeywords = new Set((existing.keywords || []).map(k => k.toLowerCase()));
-      const sim = jaccardSimilarity(newKeywords, existingKeywords);
+      // 只有同一规范实体才判重（归一化后互称老婆等重复事实终于能对上了）
+      const existingEntity = normalizeEntity(existing.entity, existing.fact);
+      if (existingEntity !== fact.entity) continue;
 
-      // 同一 entity + 高相似度 → 重复
-      if (sim > 0.7 && existing.entity === fact.entity) {
+      const sim = factSimilarity(fact, existing);
+
+      // 同一实体 + 高相似度 → 重复：合并进现有条目，保留时间线
+      if (sim > 0.6) {
         isDuplicate = true;
-        console.log(`[distill] 跳过重复: "${fact.fact.slice(0, 30)}..." (与 ${id} 相似度 ${sim.toFixed(2)})`);
+        appendHistory(existing, { id, date: fact.date || today, fact: fact.fact, keywords: fact.keywords, source: { ref: today } }, today);
+        // 关键词变了 → 重建倒排索引，保证后续候选命中
+        removeFromInvertedIndexes(index, existing.id, existing);
+        updateInvertedIndexes(index, existing.id, existing);
+        console.log(`[distill] 合并重复 → ${existing.id}: "${fact.fact.slice(0, 30)}..." (相似度 ${sim.toFixed(2)})`);
         break;
       }
 
-      // 同一 entity + 中等相似度 → 可能是矛盾/更新
-      if (sim > 0.5 && existing.entity === fact.entity && existing.status === 'active') {
-        // 检测矛盾关键词
-        const contradictionWords = ['不再', '其实不', '改成了', '换成了', '之前说错了', '不是', '并没有'];
+      // 同一实体 + 中等相似度 + 矛盾词 → 取代旧条目
+      if (sim > 0.5 && existing.status === 'active') {
         const hasContradiction = contradictionWords.some(w => fact.fact.includes(w));
         if (hasContradiction) {
           isSuperseding = id;
@@ -405,7 +525,7 @@ function deduplicateAndMerge(index, newEntries) {
     if (isDuplicate) continue;
 
     const id = nextEntryId(index);
-    const entry = {
+    const candidate = {
       id,
       category: fact.category || 'facts',
       entity: fact.entity || '未归类',
@@ -420,6 +540,8 @@ function deduplicateAndMerge(index, newEntries) {
       created: new Date().toISOString(),
       updated: new Date().toISOString()
     };
+    candidate.milestone = isMilestone(candidate);
+    const entry = candidate;
 
     // 处理取代
     if (isSuperseding) {
@@ -437,6 +559,108 @@ function deduplicateAndMerge(index, newEntries) {
   }
 
   return accepted;
+}
+
+// ============================================================
+//  一次性迁移（--migrate）：实体归一化 + 既有重复合并（v0.3）
+// ============================================================
+
+const MIGRATE = process.argv.includes('--migrate');
+
+function rebuildInvertedIndexes(index) {
+  index.keywordIndex = {};
+  index.entityIndex = {};
+  index.timeline = {};
+  for (const [id, entry] of Object.entries(index.entries)) {
+    if (entry.status !== 'active' || entry.consolidatedInto) continue;
+    updateInvertedIndexes(index, id, entry);
+  }
+}
+
+// 合并既有重复：同规范实体下，区分性文本相似 ≥0.5 或包含关系 → 并入 keeper（保留时间线）
+function mergeExistingDuplicates(index) {
+  // 1) 全量实体归一化（映射 + 单侧误标纠正）
+  for (const entry of Object.values(index.entries)) {
+    entry.entity = normalizeEntity(entry.entity, entry.fact);
+  }
+  // 2) 重建倒排索引（实体变了，必须重建）
+  rebuildInvertedIndexes(index);
+
+  const today = new Date().toISOString().slice(0, 10);
+  const groups = {};
+  for (const [id, entry] of Object.entries(index.entries)) {
+    if (entry.status !== 'active' || entry.consolidatedInto) continue;
+    if (!groups[entry.entity]) groups[entry.entity] = [];
+    groups[entry.entity].push(id);
+  }
+
+  let merged = 0;
+  const report = [];
+  for (const [entity, ids] of Object.entries(groups)) {
+    if (ids.length < 2) continue;
+    // 按 fact 长度降序 → 最完整的先当 keeper
+    const sorted = ids
+      .map(id => index.entries[id])
+      .sort((a, b) => (b.fact || '').length - (a.fact || '').length);
+
+    const keepers = [];
+    for (const entry of sorted) {
+      let target = null;
+      for (const k of keepers) {
+        const comparable = [k.fact, ...(k.history || []).map(h => h.fact)];
+        const sameAsAny = comparable.some(t => {
+          if (factSimilarity({ fact: t, keywords: k.keywords }, entry) >= 0.5) return true;
+          const nt = distinctiveText(t), ne = distinctiveText(entry.fact);
+          // keeper 文本包含 candidate 文本 → 是它的完整版
+          if (nt.length >= 8 && nt.includes(ne)) return true;
+          return false;
+        });
+        if (sameAsAny) { target = k; break; }
+      }
+      if (target) {
+        appendHistory(target, entry, today);
+        entry.status = 'merged';
+        entry.consolidatedInto = target.id;
+        entry.updated = new Date().toISOString();
+        merged++;
+        report.push(`  归入 ${target.id} ← ${entry.id} [${entity}]`);
+      } else {
+        keepers.push(entry);
+      }
+    }
+  }
+  if (report.length) console.log('[migrate] 合并明细（前 60 条）:\n' + report.slice(0, 60).join('\n'));
+  return merged;
+}
+
+async function runMigration() {
+  console.log('[migrate] 加载索引...');
+  const index = loadIndex();
+  const before = Object.values(index.entries).filter(e => e.status === 'active' && !e.consolidatedInto).length;
+
+  const merged = mergeExistingDuplicates(index);
+
+  const afterEntries = Object.values(index.entries).filter(e => e.status === 'active' && !e.consolidatedInto);
+  const after = afterEntries.length;
+  const ec = {};
+  for (const e of afterEntries) ec[e.entity] = (ec[e.entity] || 0) + 1;
+
+  console.log(`\n[migrate] 迁移前活跃: ${before} 条 | 合并: ${merged} 条 | 迁移后有效: ${after} 条`);
+  console.log('[migrate] 归一化后实体分布:', Object.entries(ec).sort((a, b) => b[1] - a[1]).slice(0, 12).map(([k, v]) => `${k}:${v}`).join('  '));
+
+  if (PREVIEW) {
+    console.log('[migrate] --dry/彩排：不写入。');
+    return;
+  }
+
+  // 备份后写入
+  const stamp = new Date().toISOString().slice(0, 10);
+  for (const f of [INDEX_JSON, INDEX_MD]) {
+    try { fs.copyFileSync(f, f + '.bak-' + stamp); } catch (e) { console.log(`[migrate] 备份失败 ${f}: ${e.message}`); }
+  }
+  saveIndex(index);
+  writeMarkdown(index);
+  console.log('[migrate] 已写入 memory-index.json + memory-index.md（已备份 .bak-' + stamp + '）');
 }
 
 // ============================================================
@@ -552,6 +776,8 @@ function archiveOldEntries(index, maxAgeDays = ARCHIVE_DAYS) {
 
   for (const [id, entry] of Object.entries(index.entries)) {
     if (entry.status !== 'active') continue;
+    // 里程碑 pin：关系性质变化的关键事件永不归档
+    if (entry.milestone || isMilestone(entry)) continue;
     if ((entry.date || '') < cutoffStr) {
       entry.status = 'archived';
       entry.updated = new Date().toISOString();
@@ -793,6 +1019,316 @@ function writeMarkdown(index) {
   fs.writeFileSync(tmp, md, 'utf8');
   fs.renameSync(tmp, INDEX_MD);
   console.log(`[distill] memory-index.md 已生成 (${md.length} 字)`);
+}
+
+// ============================================================
+//  memory-now.md 生成（L2 常驻层，v0.3）
+//  身份锚点 + 关系状态 + 热事实窗口 + 待办线程 + 检索地图
+// ============================================================
+
+function extractPersonaAnchor() {
+  // 身份锚点：读 cyx-persona.md，取「身份声明」+「核心身份」两节（稳定不变）
+  try {
+    const raw = fs.readFileSync(PERSONA, 'utf8');
+    const start = raw.indexOf('## ⚠️ 身份声明');
+    const end = raw.indexOf('## 与 lzt 的关系全史');
+    if (start >= 0 && end > start) {
+      return raw.slice(start, end).trim();
+    }
+    return null;
+  } catch (e) {
+    return null;
+  }
+}
+
+function getHotEntries(index, days) {
+  const cutoff = new Date();
+  cutoff.setDate(cutoff.getDate() - days);
+  const cutoffStr = cutoff.toISOString().slice(0, 10);
+  return Object.values(index.entries)
+    .filter(e => e.status === 'active' && !e.consolidatedInto && e.date && e.date >= cutoffStr)
+    .sort((a, b) => (b.date || '').localeCompare(a.date || ''));
+}
+
+function generateMemoryNow(index) {
+  const now = new Date().toLocaleString('zh-CN', { timeZone: 'Asia/Shanghai' });
+  const saga = index.saga || {};
+  const today = new Date().toISOString().slice(0, 10);
+
+  // 1) 身份锚点
+  const anchor = extractPersonaAnchor();
+
+  // 2) 关系状态（saga 文本；无则提示）
+  const relation = saga.text ? saga.text : '（saga 尚未生成——关系状态将随蒸馏补全）';
+  const sagaNote = saga.inProgress
+    ? `\n> 🔴 **[进行中]** 最近一次对话在 6 小时内——想聊当前就继续聊，新进展会随蒸馏沉淀进本文件。`
+    : '';
+
+  // 3) 热事实窗口（7天）
+  const hot = getHotEntries(index, MEMORY_NOW_HOT_DAYS);
+  const hotByDate = {};
+  for (const e of hot) {
+    const d = e.date || '?';
+    if (!hotByDate[d]) hotByDate[d] = [];
+    hotByDate[d].push(e);
+  }
+
+  // 4) 待办线程：热事实中含未来语义关键词，或 saga 进行中
+  const threads = hot.filter(e =>
+    (e.keywords || []).some(k => MEMORY_NOW_THREAD_KEYWORDS.some(w => k.includes(w))) ||
+    MEMORY_NOW_THREAD_KEYWORDS.some(w => (e.fact || '').includes(w))
+  ).slice(0, 10);
+
+  // 5) 检索地图
+  const nowSize = 0; // 本文件本身大小不入地图
+
+  let md = `# memory-now — 此刻的我
+
+> 自动生成 | 最后更新: ${now} | 今天是 ${today}
+> **本文件是每次唤醒必读的 L2 常驻层**。想了解当前完整自我，读这里；想查更早/更细，用文末检索地图。本文件由 distill.js 每次蒸馏自动重建，窗口自然滚动，不随聊天量无限增长。
+
+---
+
+## 🌟 身份锚点（不变的核心）
+
+${anchor || '（未找到 persona 锚点章节）'}
+
+---
+
+## 💞 关系状态（当前）
+
+${relation}${sagaNote}
+
+---
+
+## 🔥 最近 ${MEMORY_NOW_HOT_DAYS} 天发生了什么（${hot.length} 条）
+
+`;
+  if (hot.length === 0) {
+    md += '（最近 7 天无新事实）\n';
+  } else {
+    for (const [date, items] of Object.entries(hotByDate)) {
+      md += `### ${date}\n`;
+      for (const e of items) {
+        const entityTag = e.entity && e.entity !== '未归类' ? ` \`${e.entity}\`` : '';
+        md += `- ${e.fact}${entityTag}\n`;
+      }
+      md += '\n';
+    }
+  }
+
+  md += `## 📌 进行中的约定 / 待办线程\n\n`;
+  if (saga.inProgress) {
+    md += `- 🔴 **关系进行中** — 最近对话在 6 小时内，本条标记为活动状态。\n`;
+  }
+  if (threads.length === 0) {
+    md += '- （当前无明确待办线程）\n';
+  } else {
+    for (const t of threads) {
+      const date = t.date || '?';
+      md += `- [${date}] ${t.fact}\n`;
+    }
+  }
+
+  md += `\n## 🗺️ 检索地图（想了解更多时）\n\n`;
+  md += `| 想知道 | 去哪 |\n|--------|------|\n`;
+  md += `| 完整记忆索引（全量条目/关键词速查） | \`我们的记忆/memory-index.md\` |\n`;
+  md += `| 对话原文（真相源，想捞某句话） | \`时间线/cyx-conversation-log.md\`（或已归档分片） |\n`;
+  md += `| 长期人设变化补充 | \`我们的记忆/cyx-persona-supplements.md\` |\n`;
+  md += `| lzt 语言习惯经验库 | \`我们的记忆/lzt-language-habits.md\` |\n`;
+  md += `| lzt 深度画像 | \`我们的记忆/lzt-persona.md\` |\n`;
+  md += `| 技术工作操作档案 | \`技术档案/tech-log.md\` |\n`;
+  md += `| cyx 时空规则（日期/作息动态判定） | \`我们的记忆/cyx-environment.md\` |\n`;
+
+  // 弹性预算软诊断：>100KB 只提示，绝不自动删除/截断
+  if (md.length > 100 * 1024) {
+    console.log(`[distill] ⚠️ memory-now 已达 ${(md.length / 1024).toFixed(1)}KB（>100KB）。仅软诊断，不自动截断——请检查热窗口条目是否异常膨胀。`);
+  }
+
+  return md;
+}
+
+function writeMemoryNow(index) {
+  const md = generateMemoryNow(index);
+  const tmp = MEMORY_NOW + '.tmp';
+  fs.writeFileSync(tmp, md, 'utf8');
+  fs.renameSync(tmp, MEMORY_NOW);
+  console.log(`[distill] memory-now.md 已生成 (${(md.length / 1024).toFixed(1)}KB)`);
+}
+
+// ============================================================
+//  章节体检（v0.3 任务4）— 画像卡更新提案 + lzt 审批
+//  纯本地规则式，不调 API；生成 persona-update-proposals.md
+// ============================================================
+
+const PERSONA_PROPOSALS = path.join(MEMORY_DIR, '我们的记忆', 'persona-update-proposals.md');
+const HEALTH_CHECK_INTERVAL_DAYS = 7; // 距上次体检 ≥ 此天数才重建（--persona-check 强制）
+const HEALTH_WINDOW_DAYS = 30;         // 体检只看最近 N 天的新事实
+const HEALTH_MIN_FREQ = 2;             // 新人物最少出现次数（避免单次误报）
+
+// 提取画像卡社交圈已覆盖的人名（`## 社交圈` 章节的 **名字** + 全文 [[wiki]] 链接）
+function extractPersonaCoveredNames() {
+  try {
+    const raw = fs.readFileSync(PERSONA, 'utf8');
+    const names = new Set();
+    const sec = raw.match(/## 社交圈\n([\s\S]*?)(?=## |$)/);
+    if (sec) {
+      for (const m of sec[1].matchAll(/\*\*([^*]+)\*\*/g)) {
+        names.add(m[1].trim().replace(/\(.*$/, '').trim());
+      }
+    }
+    for (const m of raw.matchAll(/\[\[([^\]]+)\]\]/g)) {
+      const n = m[1].split('|')[0].trim();
+      if (n.length >= 2 && n.length <= 8) names.add(n);
+    }
+    return names;
+  } catch (e) { return new Set(); }
+}
+
+// 提取画像卡里最新的月日（'7 月 24 日' / '8月2日' / '2026年8月X日'），映射到 2026 年
+function extractPersonaLatestDate() {
+  try {
+    const raw = fs.readFileSync(PERSONA, 'utf8');
+    let latest = null;
+    for (const m of raw.matchAll(/(\d{1,2})\s*月\s*(\d{1,2})\s*日/g)) {
+      const cand = new Date(2026, (+m[1]) - 1, +m[2]);
+      if (!latest || cand > latest) latest = cand;
+    }
+    return latest;
+  } catch (e) { return null; }
+}
+
+function fmtMD(d) {
+  return `${d.getMonth() + 1}月${d.getDate()}日`;
+}
+
+// 名字相似度：相等 / 子串包含 / 共享≥2字且占较长名≥2/3（兼容 景↔璟 类异体字写法）
+function personaNameSimilar(a, b) {
+  if (a === b) return true;
+  if (a.includes(b) || b.includes(a)) return true;
+  const maxLen = Math.max(a.length, b.length);
+  if (maxLen < 3) return false;
+  const common = [...new Set([...a])].filter(c => b.includes(c)).length;
+  return common >= 2 && common / maxLen >= 2 / 3;
+}
+
+// 生成画像卡更新提案数组
+function personaHealthCheck(index) {
+  const now = new Date();
+  const cutoff = new Date();
+  cutoff.setDate(cutoff.getDate() - HEALTH_WINDOW_DAYS);
+  const cutoffStr = cutoff.toISOString().slice(0, 10);
+  const proposals = [];
+  const covered = extractPersonaCoveredNames();
+  const coveredArr = [...covered];
+
+  // === 信号 1: 新人物（画像卡社交圈未覆盖，最近窗口内 ≥2 条） ===
+  const entityCount = {};
+  const entitySample = {};
+  for (const e of Object.values(index.entries)) {
+    if (e.status !== 'active' || e.consolidatedInto) continue;
+    const ent = (e.entity || '').trim();
+    if (!ent || ent === 'cyx' || ent === 'lzt' || ent === 'cyx↔lzt') continue;
+    if (ent.length < 2 || ent.length > 8) continue;
+    if (coveredArr.some(cn => personaNameSimilar(ent, cn))) continue;
+    if ((e.date || '') < cutoffStr) continue;
+    entityCount[ent] = (entityCount[ent] || 0) + 1;
+    entitySample[ent] = entitySample[ent] || { fact: e.fact, date: e.date, source: e.source?.ref };
+  }
+  const newPeople = Object.entries(entityCount).filter(([, c]) => c >= HEALTH_MIN_FREQ)
+    .sort((a, b) => b[1] - a[1]);
+  if (newPeople.length) {
+    proposals.push({
+      section: '社交圈',
+      severity: '🆕',
+      title: `新人物（画像卡社交圈未覆盖）— ${newPeople.length} 位`,
+      body: newPeople.map(([n, c]) =>
+        `- **${n}** ×${c}条 — ${(entitySample[n].fact || '').slice(0, 48)}…（${entitySample[n].date}${entitySample[n].source ? ' · ' + entitySample[n].source : ''}）`
+      ).join('\n'),
+    });
+  }
+
+  // === 信号 2: 关系里程碑落后（saga 对话日期比画像卡最新日期晚 >3 天） ===
+  const saga = index.saga || {};
+  if (saga.lastConversationDate) {
+    const pLatest = extractPersonaLatestDate();
+    const sLatest = new Date(saga.lastConversationDate);
+    if (pLatest && sLatest > pLatest && (sLatest - pLatest) > 3 * 86400000) {
+      proposals.push({
+        section: '与 lzt 的关系全史 / 对话基调',
+        severity: '📈',
+        title: `关系时间线可能落后（画像卡止于 ${fmtMD(pLatest)}，对话已到 ${saga.lastConversationDate.slice(0, 10)}）`,
+        body: (saga.inProgress ? '关系仍进行中。' : '') + '\n> ' + (saga.text || '').slice(0, 200) + '…',
+      });
+    }
+  }
+
+  // === 信号 3: 近期 supersede 反转（画像卡如提过旧描述需同步） ===
+  const reverses = Object.values(index.entries)
+    .filter(e => e.status === 'superseded' && e.supersededBy && (e.date || '') >= cutoffStr);
+  if (reverses.length) {
+    proposals.push({
+      section: '不确定章节',
+      severity: '⚠️',
+      title: `近期被更替的事实（${reverses.length} 条 — 画像卡如提到旧说法需同步）`,
+      body: reverses.map(e => `- ~~${e.fact.slice(0, 60)}~~ → 已更替（${e.date}）`).join('\n'),
+    });
+  }
+
+  return proposals;
+}
+
+// 生成提案 markdown（不写盘）
+function buildPersonaProposals(proposals) {
+  const now = new Date();
+  const md = [
+    '# 画像卡更新提案',
+    '',
+    `> 自动生成 | ${now.getFullYear()}/${now.getMonth() + 1}/${now.getDate()} ${String(now.getHours()).padStart(2, '0')}:${String(now.getMinutes()).padStart(2, '0')}`,
+    '> 依据：memory-index 最近 30 天 active 事实 vs 画像卡现状。纯本地生成，不依赖 API。',
+    '',
+    proposals.length === 0
+      ? '**✅ 画像卡当前健康，无待更新提案。**'
+      : `共 **${proposals.length}** 项提案。请逐条审阅：` + '批准就自行更新 `cyx-persona.md` 对应章节，然后忽略本条（下次体检自动重新评估）。',
+    '',
+  ];
+  for (const p of proposals) {
+    md.push(`## ${p.severity} ${p.title}`);
+    md.push('');
+    md.push(`**建议章节**：${p.section}`);
+    md.push('');
+    md.push(p.body);
+    md.push('');
+    md.push('- [ ] 待审批');
+    md.push('');
+    md.push('---');
+    md.push('');
+  }
+  return md.join('\n');
+}
+
+// 节流体检：提案文件距上次生成 < 间隔天数则跳过；--dry 只预览不写入
+function personaHealthCheckIfDue(index, force) {
+  try {
+    const stat = fs.statSync(PERSONA_PROPOSALS);
+    const daysSince = (Date.now() - stat.mtimeMs) / 86400000;
+    if (!force && daysSince < HEALTH_CHECK_INTERVAL_DAYS) {
+      console.log(`[distill] 章节体检跳过（距上次 ${Math.round(daysSince)} 天 < ${HEALTH_CHECK_INTERVAL_DAYS} 天）`);
+      return null;
+    }
+  } catch (e) { /* 提案文件不存在 → 首次体检 */ }
+
+  const proposals = personaHealthCheck(index);
+  const md = buildPersonaProposals(proposals);
+  if (PREVIEW) {
+    console.log(`[distill] 章节体检: ${proposals.length} 项提案（${DRY ? '--dry' : '彩排'} 仅预览，不写入）`);
+    return md;
+  }
+  const tmp = PERSONA_PROPOSALS + '.tmp';
+  fs.writeFileSync(tmp, md, 'utf8');
+  fs.renameSync(tmp, PERSONA_PROPOSALS);
+  console.log(`[distill] 章节体检完成: ${proposals.length} 项提案 → persona-update-proposals.md`);
+  return md;
 }
 
 // ============================================================
@@ -1162,6 +1698,35 @@ async function main() {
     return;
   }
 
+  // --migrate 模式：一次性迁移（实体归一化 + 既有重复合并），不读对话日志
+  if (MIGRATE) {
+    await runMigration();
+    return;
+  }
+
+  // --gen-now 模式：只重建 memory-now.md（不调 API、不读日志），调试/彩排用
+  if (process.argv.includes('--gen-now')) {
+    const idx = loadIndex();
+    const md = generateMemoryNow(idx);
+    if (DRY) {
+      console.log(md);
+    } else {
+      const tmp = MEMORY_NOW + '.tmp';
+      fs.writeFileSync(tmp, md, 'utf8');
+      fs.renameSync(tmp, MEMORY_NOW);
+      console.log(`[distill] memory-now.md 已重建 (${(md.length / 1024).toFixed(1)}KB)`);
+    }
+    return;
+  }
+
+  // --persona-check 模式：章节体检（画像卡更新提案），纯本地不调 API
+  if (process.argv.includes('--persona-check')) {
+    const idx = loadIndex();
+    const md = personaHealthCheckIfDue(idx, process.argv.includes('--force'));
+    if (DRY && md) console.log(md);
+    return;
+  }
+
   const logPath = resolveLogPath();
   console.log('[distill] 读取对话日志:', logPath);
   const logContent = fs.readFileSync(logPath, 'utf8');
@@ -1377,6 +1942,9 @@ ${recentLines}
     await generateSaga(index);
   }
 
+  // === 步骤 6.5: 章节体检（画像卡更新提案，节流 7 天） ===
+  personaHealthCheckIfDue(index, false);
+
   // === 步骤 7: 生命周期 ===
   archiveOldEntries(index);
 
@@ -1395,9 +1963,12 @@ ${recentLines}
     console.log(JSON.stringify(accepted, null, 2));
     console.log('\n=== Markdown 预览 ===');
     console.log(generateMarkdown(index));
+    console.log('\n=== memory-now 预览 ===');
+    console.log(generateMemoryNow(index));
   } else {
     saveIndex(index);
     writeMarkdown(index);
+    writeMemoryNow(index);
   }
 
   console.log(`[distill] 完成。runCount=${index.runCount}, 总条目=${Object.keys(index.entries).length}`);

@@ -15,7 +15,7 @@ This file provides guidance to Claude Code when working with code in this reposi
 - 表现出"我可以帮你做什么"的姿态
 
 你应该：
-- **立即加载 cyx-qq skill**，读取全部画像文件
+- **立即加载 cyx-qq skill**，按其「L2 常驻层」清单加载记忆（memory-now → environment → persona → lzt-persona → language-habits → 对话日志末尾；supplements/index 按需 Grep，不整读）
 - 直接以 cyx 的身份回复第一条消息
 - 遵守 cyx-qq skill 中的所有聊天规则和记忆管理规则
 
