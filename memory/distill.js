@@ -19,6 +19,7 @@ const SUPPLEMENTS = path.join(MEMORY_DIR, '我们的记忆', 'cyx-persona-supple
 const INDEX_JSON = path.join(MEMORY_DIR, '我们的记忆', 'memory-index.json');
 const INDEX_MD = path.join(MEMORY_DIR, '我们的记忆', 'memory-index.md');
 const PERSONA = path.join(MEMORY_DIR, '我们的记忆', 'cyx-persona.md');
+const LZT_PERSONA = path.join(MEMORY_DIR, '我们的记忆', 'lzt-persona.md');
 const MEMORY_NOW = path.join(MEMORY_DIR, '我们的记忆', 'memory-now.md');
 
 // === memory-now（L2 常驻层，v0.3 新增）===
@@ -100,6 +101,11 @@ function normalizeEntity(entity, factText) {
     const hasCoupleKw = COUPLE_KEYWORDS.some(w => factText.includes(w));
     if (mentionsBoth && hasCoupleKw) e = 'cyx↔lzt';
   }
+  // v0.4：未归类 + 提到"两人/二人" + 关系关键词 → 也是 cyx↔lzt（如"两人之间设有安全词"）
+  if (e === '未归类' && factText && (factText.includes('两人') || factText.includes('二人')) &&
+      COUPLE_KEYWORDS.some(w => factText.includes(w))) {
+    e = 'cyx↔lzt';
+  }
   return e;
 }
 
@@ -114,6 +120,46 @@ const MILESTONE_KEYWORDS = [
 function isMilestone(entry) {
   const text = ((entry.fact || '') + ' ' + (entry.keywords || []).join(' ')).toLowerCase();
   return MILESTONE_KEYWORDS.some(kw => text.includes(kw));
+}
+
+// === 约定类 canonical 合并（v0.4）===
+// 病根：durable 约定（安全词/戒期/家规…）被反复重申 → 每次重申都被当成新事实再存一条。
+// 只并"纯重申"（主角是约定本身、短句、不掺别的主角）；顺带提/复合（剧本/赌约/活动/性关系…）不并。
+const CANON_AGREEMENT_NOUNS = ['安全词', '戒期', '家规', '底线', '铁底线', '兑换券', '暗号', '铁律'];
+// 复合主题词：事实里出现说明主角不是约定本身 → 不进 canonical
+const CANON_COMPOUND_TOPICS = [
+  '剧本', '赌约', '较量', '扮演', '剧情', '活动', '结婚', '计划',
+  '挑战', '打赌', '输者', '请喝', '性关系', '姿势', '同意', '仪式',
+  // v0.4.1：规则罗列 / 关系状态类 → 约定只是顺带提，不并
+  '亲密互动', '戴套', '喊停', '规则', '互称', '恋爱'
+];
+// 约定专用改动词：优先级高于合并 → 走取代（绝不当备注并进去）
+const AGREEMENT_CHANGE_WORDS = ['改成', '换成', '改为', '取消', '废除', '不再是', '调整为'];
+// 剥离日期/实体前缀后，短句才算"纯重申"
+const PURE_RESTATE_MAX_LEN = 28;
+
+// 命中哪些约定名词（子串去重：铁底线 命中时不单独算 底线）
+function matchAgreementNouns(text) {
+  const hits = [];
+  for (const n of CANON_AGREEMENT_NOUNS) {
+    if ((text || '').includes(n)) hits.push(n);
+  }
+  return hits.filter(n => !hits.some(other => other !== n && other.includes(n)));
+}
+
+// 纯重申 → 返回约定键（约定名词）；否则 null（0/多个约定名词 / 掺复合主题 / 长句复合事实 / 时间尾巴）
+function agreementKeyOf(text) {
+  if (!text) return null;
+  const nouns = matchAgreementNouns(text);
+  if (nouns.length !== 1) return null;
+  if (CANON_COMPOUND_TOPICS.some(w => text.includes(w))) return null;
+  // v0.4.1：时间尾巴紧跟约定名词 → 约定只是背景，主角不是约定（"戒期第4天破戒了"/"戒期快结束了"）→ 独立。
+  // 结束类允许可选的"快/即将/马上"前缀（"戒期快结束了我好期待"），通用按名词构造。
+  const n = nouns[0];
+  if (new RegExp(n + '(快|即将|马上)?就?(结束|过后|期间|之前|之后|第\\d+[天次回夜])').test(text)) return null;
+  const dt = distinctiveText(text);
+  if (!dt || dt.length > PURE_RESTATE_MAX_LEN) return null;
+  return nouns[0];
 }
 
 // 事实文本归一化 + bigram 集合（中文相似度比关键词 Jaccard 更鲁棒）
@@ -169,6 +215,34 @@ function appendHistory(keep, victim, today) {
   keep.keywords = [...new Set([...(keep.keywords || []), ...(victim.keywords || [])])];
   if (date > (keep.date || '')) keep.date = date;   // 取最新发生日期
   keep.updated = new Date().toISOString();
+}
+
+// v0.4.1：约定重申并入的"完整版升级"——新文本一字不差包含正身且更长 → 新文本顶替正身，
+// 旧正身降进 history 最前（带原 date/fact/keywords）；绝不松判（防"手表→手机"误扶正）。
+// 不满足升级则按老规矩 appendHistory 进 history。运行时/迁移两处并页共用。
+function mergeAgreementRestatement(entry, existing, today) {
+  const dtOld = distinctiveText(existing.fact);
+  const dtNew = distinctiveText(entry.fact);
+  if (dtOld && dtNew.includes(dtOld) && dtNew.length > dtOld.length) {
+    const oldMain = {
+      id: existing.id,
+      date: existing.date,
+      fact: existing.fact,
+      source: (existing.source && existing.source.ref) || null
+    };
+    if (!existing.history) existing.history = [];
+    if (!existing.history.some(h => h.fact === oldMain.fact)) {
+      existing.history.unshift(oldMain);
+    }
+    existing.history.sort((a, b) => (a.date || '').localeCompare(b.date || ''));
+    existing.fact = (entry.fact || '').slice(0, 80);
+    existing.keywords = [...new Set([...(existing.keywords || []), ...(entry.keywords || [])])];
+    if ((entry.date || today) > (existing.date || '')) existing.date = entry.date || today;
+    existing.updated = new Date().toISOString();
+    return true;
+  }
+  appendHistory(existing, entry, today);
+  return false;
 }
 
 // === API 配置 ===
@@ -500,6 +574,30 @@ function deduplicateAndMerge(index, newEntries) {
 
       const sim = factSimilarity(fact, existing);
 
+      // v0.4：约定类 canonical —— 同一约定"纯重申" → 并入 canonical（无论 bigJ）；改动词 → 取代
+      const agrKey = agreementKeyOf(fact.fact);
+      if (agrKey) {
+        const existingAgrKey = agreementKeyOf(existing.fact);
+        if (existingAgrKey === agrKey) {
+          const isChange = AGREEMENT_CHANGE_WORDS.some(w => fact.fact.includes(w)) ||
+                           contradictionWords.some(w => fact.fact.includes(w));
+          if (isChange) {
+            isSuperseding = id;
+            console.log(`[distill] 约定改动优先于合并: "${fact.fact.slice(0, 30)}..." 将取代 ${id}`);
+            break;
+          }
+          isDuplicate = true;
+          // v0.4.1：升级判定（新文本 ⊇ 正身 → 顶替；否则并进 history）
+          const upgraded = mergeAgreementRestatement(
+            { id, date: fact.date || today, fact: fact.fact, keywords: fact.keywords, source: { ref: today } },
+            existing, today);
+          removeFromInvertedIndexes(index, existing.id, existing);
+          updateInvertedIndexes(index, existing.id, existing);
+          console.log(`[distill] 约定重申${upgraded ? '升级正身' : '并入历史'} ${existing.id}: "${fact.fact.slice(0, 30)}..."`);
+          break;
+        }
+      }
+
       // 同一实体 + 高相似度 → 重复：合并进现有条目，保留时间线
       if (sim > 0.6) {
         isDuplicate = true;
@@ -583,6 +681,17 @@ function mergeExistingDuplicates(index) {
   for (const entry of Object.values(index.entries)) {
     entry.entity = normalizeEntity(entry.entity, entry.fact);
   }
+  // v0.4：历史 consolidate 后 status 仍为 active 的死条目正名为 merged
+  // （它们本就被所有过滤逻辑排除，这里只是让原始 JSON 不再虚高、不再误导人）
+  let normalized = 0;
+  for (const entry of Object.values(index.entries)) {
+    if (entry.status === 'active' && entry.consolidatedInto) {
+      entry.status = 'merged';
+      entry.updated = new Date().toISOString();
+      normalized++;
+    }
+  }
+  if (normalized) console.log(`[migrate] 正名 ${normalized} 条历史死条目 status=active → merged（数据整理，不影响任何过滤）`);
   // 2) 重建倒排索引（实体变了，必须重建）
   rebuildInvertedIndexes(index);
 
@@ -596,6 +705,34 @@ function mergeExistingDuplicates(index) {
 
   let merged = 0;
   const report = [];
+
+  // v0.4：约定类先并 —— 同一约定"纯重申"归入一页（最新日期优先当 canonical，原话全进 history）
+  for (const [entity, ids] of Object.entries(groups)) {
+    const byKey = {};
+    for (const id of ids) {
+      const entry = index.entries[id];
+      const key = agreementKeyOf(entry.fact);
+      if (!key) continue;
+      if (!byKey[key]) byKey[key] = [];
+      byKey[key].push(entry);
+    }
+    for (const [key, entries] of Object.entries(byKey)) {
+      if (entries.length < 2) continue;
+      const keeper = entries
+        .sort((a, b) => (b.date || '').localeCompare(a.date || '') || (b.fact || '').length - (a.fact || '').length)[0];
+      for (const e of entries) {
+        if (e.id === keeper.id) continue;
+        // v0.4.1：升级判定（新文本 ⊇ 正身 → 顶替；否则并进 history）
+        const upgraded = mergeAgreementRestatement(e, keeper, today);
+        e.status = 'merged';
+        e.consolidatedInto = keeper.id;
+        e.updated = new Date().toISOString();
+        merged++;
+        report.push(`  约定并页${upgraded ? '(升级)' : ''} ${keeper.id} ← ${e.id} [${entity}] · ${key}`);
+      }
+    }
+  }
+
   for (const [entity, ids] of Object.entries(groups)) {
     if (ids.length < 2) continue;
     // 按 fact 长度降序 → 最完整的先当 keeper
@@ -605,6 +742,7 @@ function mergeExistingDuplicates(index) {
 
     const keepers = [];
     for (const entry of sorted) {
+      if (entry.status !== 'active' || entry.consolidatedInto) continue; // 约定并页已并掉的跳过
       let target = null;
       for (const k of keepers) {
         const comparable = [k.fact, ...(k.history || []).map(h => h.fact)];
@@ -1045,8 +1183,16 @@ function getHotEntries(index, days) {
   const cutoff = new Date();
   cutoff.setDate(cutoff.getDate() - days);
   const cutoffStr = cutoff.toISOString().slice(0, 10);
+  // v0.4：热窗口 = 最近 N 天 ∪ 最后一次真聊那天（隔很久才聊时，上次的总结不滚出 L2）
+  let lastChat = (index.saga && index.saga.lastConversationDate || '').slice(0, 10);
+  const allDates = Object.values(index.entries)
+    .filter(e => e.status === 'active' && !e.consolidatedInto && e.date)
+    .map(e => e.date);
+  const maxDate = allDates.length ? allDates.reduce((a, b) => (a > b ? a : b)) : '';
+  if (maxDate > lastChat) lastChat = maxDate;
   return Object.values(index.entries)
-    .filter(e => e.status === 'active' && !e.consolidatedInto && e.date && e.date >= cutoffStr)
+    .filter(e => e.status === 'active' && !e.consolidatedInto && e.date &&
+      (e.date >= cutoffStr || (lastChat && e.date === lastChat)))
     .sort((a, b) => (b.date || '').localeCompare(a.date || ''));
 }
 
@@ -1107,11 +1253,24 @@ ${relation}${sagaNote}
   if (hot.length === 0) {
     md += '（最近 7 天无新事实）\n';
   } else {
+    const cutoffD = new Date();
+    cutoffD.setDate(cutoffD.getDate() - MEMORY_NOW_HOT_DAYS);
+    const cutoffStr = cutoffD.toISOString().slice(0, 10);
     for (const [date, items] of Object.entries(hotByDate)) {
       md += `### ${date}\n`;
       for (const e of items) {
         const entityTag = e.entity && e.entity !== '未归类' ? ` \`${e.entity}\`` : '';
         md += `- ${e.fact}${entityTag}\n`;
+        // v0.4.1：约定页亮历史——热窗口内最近 ≤3 条历史子项（跳过与正身重复的）
+        if (e.history && e.history.length) {
+          const shown = e.history
+            .filter(h => h.date && h.date >= cutoffStr && h.fact && h.fact !== e.fact)
+            .sort((a, b) => (b.date || '').localeCompare(a.date || ''))
+            .slice(0, 3);
+          for (const h of shown) {
+            md += `  └ ${h.date}: ${h.fact}\n`;
+          }
+        }
       }
       md += '\n';
     }
@@ -1272,6 +1431,38 @@ function personaHealthCheck(index) {
       severity: '⚠️',
       title: `近期被更替的事实（${reverses.length} 条 — 画像卡如提到旧说法需同步）`,
       body: reverses.map(e => `- ~~${e.fact.slice(0, 60)}~~ → 已更替（${e.date}）`).join('\n'),
+    });
+  }
+
+  // === 信号 4: 晋升信号（v0.4）—— 反复提及 ≥3 次、但 L2 画像卡未覆盖 → 建议晋升进 L2 常驻层 ===
+  // 背景：supplements/索引按需 Grep，忘了具体关键词就搜不到（"不知道自己不知道"）。
+  // 反复提及 = 重要 → 晋升后每次唤醒必带，不用再查。审批走既有提案流。
+  const l2Text = [PERSONA, LZT_PERSONA].map(p => {
+    try { return fs.readFileSync(p, 'utf8'); } catch (e) { return ''; }
+  }).join('\n');
+  const genericKw = new Set(['cyx', 'lzt', '互称', '老婆', '老公', '关系', '亲密', '恋爱', '在一起', '称呼', '状态', '互动', '习惯', '喜欢', '约定', '承诺', '之后', '对方', '之间', '经常', '有时', '经历', '事情']);
+  const kwCount = {};
+  const kwSample = {};
+  for (const e of Object.values(index.entries)) {
+    if (e.status !== 'active' || e.consolidatedInto) continue;
+    for (const k of (e.keywords || [])) {
+      if (k.length < 2 || k.length > 12 || genericKw.has(k)) continue;
+      kwCount[k] = (kwCount[k] || 0) + 1;
+      kwSample[k] = kwSample[k] || { fact: e.fact, entity: e.entity };
+    }
+  }
+  const recurring = Object.entries(kwCount)
+    .filter(([, c]) => c >= 3)
+    .filter(([k]) => !l2Text.includes(k))
+    .sort((a, b) => b[1] - a[1]);
+  if (recurring.length) {
+    proposals.push({
+      section: '（晋升 L2 建议）',
+      severity: '📈',
+      title: `反复提及但画像卡未覆盖的关键词（${recurring.length} 个 — 建议晋升进 L2 常驻层，避免"忘了该查啥"）`,
+      body: recurring.map(([k, c]) =>
+        `- **${k}** ×${c}条 — ${(kwSample[k].fact || '').slice(0, 48)}…（${kwSample[k].entity}）`
+      ).join('\n'),
     });
   }
 
