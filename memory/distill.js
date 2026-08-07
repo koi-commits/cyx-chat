@@ -9,6 +9,12 @@ const path = require('path');
 
 const MEMORY_DIR = "C:/Users/ko'i/.claude/projects/D--Claude-code/memory";
 const CONV_LOG = path.join(MEMORY_DIR, '时间线', 'cyx-conversation-log.md');
+const CHECKPOINT = path.join(__dirname, '..', 'logs', 'watch-checkpoint.json');
+// --log <path> 覆盖活动日志路径（调试/彩排用），优先级最高
+const LOG_OVERRIDE = (() => {
+  const i = process.argv.indexOf('--log');
+  return i >= 0 && process.argv[i + 1] ? process.argv[i + 1] : null;
+})();
 const SUPPLEMENTS = path.join(MEMORY_DIR, '我们的记忆', 'cyx-persona-supplements.md');
 const INDEX_JSON = path.join(MEMORY_DIR, '我们的记忆', 'memory-index.json');
 const INDEX_MD = path.join(MEMORY_DIR, '我们的记忆', 'memory-index.md');
@@ -1106,6 +1112,46 @@ function appendLangHabits(newHabits) {
 }
 
 // ============================================================
+//  活动日志路径解析（v0.2，spec: docs/memory-growth-spec.md）
+// ============================================================
+// 优先级: --log 覆盖 > --fixture > checkpoint.activeLogPath > 固定名
+// 活动日志刚换本（空且 lastRolledAt 很近）时，回读最近归档，避免提炼丢素材
+
+function getActiveLogPath() {
+  try {
+    if (fs.existsSync(CHECKPOINT)) {
+      const cp = JSON.parse(fs.readFileSync(CHECKPOINT, 'utf8'));
+      if (cp.activeLogPath && fs.existsSync(cp.activeLogPath)) return cp.activeLogPath;
+    }
+  } catch (e) { /* 损坏则回退 */ }
+  return CONV_LOG;
+}
+
+function resolveLogPath() {
+  if (LOG_OVERRIDE) return LOG_OVERRIDE;
+  if (FIXTURE) return FIXTURE;
+  const active = getActiveLogPath();
+  try {
+    // 活动日志为空/极小 + 刚换过本（30 分钟内）→ 读最近归档，防止提炼丢素材
+    if (fs.existsSync(active) && fs.statSync(active).size < 200) {
+      const cp = JSON.parse(fs.readFileSync(CHECKPOINT, 'utf8'));
+      if (cp.lastRolledAt && (Date.now() - new Date(cp.lastRolledAt).getTime()) < 30 * 60 * 1000) {
+        const timeline = path.join(MEMORY_DIR, '时间线');
+        const archives = fs.readdirSync(timeline)
+          .filter(f => /^cyx-conversation-log-.*\.md$/.test(f))
+          .map(f => ({ p: path.join(timeline, f), mtime: fs.statSync(path.join(timeline, f)).mtimeMs }))
+          .sort((a, b) => b.mtime - a.mtime);
+        if (archives.length) {
+          console.log(`[distill] 活动日志刚换本（空），改读最近归档: ${path.basename(archives[0].p)}`);
+          return archives[0].p;
+        }
+      }
+    }
+  } catch (e) { /* 忽略，回退活动路径 */ }
+  return active || CONV_LOG;
+}
+
+// ============================================================
 //  主流程
 // ============================================================
 
@@ -1116,8 +1162,9 @@ async function main() {
     return;
   }
 
-  console.log('[distill] 读取对话日志...');
-  const logContent = FIXTURE ? fs.readFileSync(FIXTURE, 'utf8') : fs.readFileSync(CONV_LOG, 'utf8');
+  const logPath = resolveLogPath();
+  console.log('[distill] 读取对话日志:', logPath);
+  const logContent = fs.readFileSync(logPath, 'utf8');
   if (FIXTURE) console.log(`[distill] 彩排模式: 使用 fixture ${FIXTURE}`);
 
   // 取最近 300 行

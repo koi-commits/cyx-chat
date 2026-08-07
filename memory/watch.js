@@ -41,9 +41,17 @@ const LOG_DIRS = ['D:/LLBot/bin/llbot/data/logs', 'D:/LLBot/data/logs'];
 const MEMORY_DIR = "C:/Users/ko'i/.claude/projects/D--Claude-code/memory";
 const CONV_LOG = path.join(MEMORY_DIR, '时间线', 'cyx-conversation-log.md');
 const CHECKPOINT = path.join(__dirname, '..', 'logs', 'watch-checkpoint.json');
+
+// === 换本触发（章节断点驱动，spec v0.2） ===
+const LOG_ROLL_SOFT = 1 * 1024 * 1024;            // 软上限 1MB：达到后等静默断点
+const LOG_ROLL_HARD = 5 * 1024 * 1024;            // 硬上限 5MB：强制换本兜底
+const LOG_ROLL_SILENT_MS = 12 * 60 * 60 * 1000;   // 静默断点：12h 无新消息算一章收尾
+const ROLL_TRIGGER_FILE = path.join(__dirname, '..', 'logs', 'roll-trigger.txt'); // 手动翻页标记（内容为章节名）
 const LZT_QQ = '2677900455';
 const CYX_QQ = '3981196346';
 const DISTILL_SCRIPT = path.join(__dirname, 'distill.js');
+// 换本（章节滚动）逻辑复用自 roll-log.js，watch 与手动命令共用一套
+const { performRoll } = require('./roll-log.js');
 
 // === QQ 小黄脸 face ID → 名称映射（与 filter.js 共用 face-map.json） ===
 // 纯表情出站消息落盘时生成占位文本（如 [表情:爱心]），避免整对丢失
@@ -73,7 +81,8 @@ const DISTILL_MAX_GAP_HOURS = 2;
 
 // 当前内存状态（只是缓存，真相在 checkpoint）
 let checkpoint = null;     // 从文件加载的 checkpoint 对象
-let lastIn = null;         // 最近一条 lzt 消息 { text, time }
+// 最近一条 lzt 消息 { text, time } 持久化在 checkpoint.pendingLzt——
+// 无 cyx 回复也能单独落库（不丢最后一句），且 watch 重启后不丢失
 let distilling = false;    // 是否有 distill 进程在跑
 
 // === Checkpoint 操作 ===
@@ -91,10 +100,30 @@ function loadCheckpoint() {
   if (typeof checkpoint.unDistilled !== 'number') checkpoint.unDistilled = 0;
   if (!checkpoint.lastDistill) checkpoint.lastDistill = null;
   if (typeof checkpoint.distilling !== 'boolean') checkpoint.distilling = false;
+  // 换本字段兼容（v0.2）：缺失时回退固定名活动日志
+  if (!checkpoint.activeLogPath) checkpoint.activeLogPath = CONV_LOG;
+  if (!checkpoint.lastRolledAt) checkpoint.lastRolledAt = null;
+  if (typeof checkpoint.rollCount !== 'number') checkpoint.rollCount = 0;
+  // 待落库的 lzt 消息（无 cyx 回复时单独写）：兼容旧 checkpoint 无此字段
+  if (!checkpoint.pendingLzt || typeof checkpoint.pendingLzt !== 'object') checkpoint.pendingLzt = null;
 }
 
 function saveCheckpoint() {
   try {
+    // 合并外部换本（roll-log.js 独立进程手动翻页）：磁盘上的 lastRolledAt/rollCount 可能比
+    // watch 内存更新（内存不知道外部翻页），写盘前以较新的一方为准，避免旧内存值覆盖。
+    try {
+      const disk = JSON.parse(fs.readFileSync(CHECKPOINT, 'utf8'));
+      if (disk.lastRolledAt && (!checkpoint.lastRolledAt || disk.lastRolledAt > checkpoint.lastRolledAt)) {
+        checkpoint.lastRolledAt = disk.lastRolledAt;
+      }
+      if (typeof disk.rollCount === 'number' && disk.rollCount > (checkpoint.rollCount || 0)) {
+        checkpoint.rollCount = disk.rollCount;
+      }
+      if (disk.activeLogPath && disk.activeLogPath !== checkpoint.activeLogPath && fs.existsSync(disk.activeLogPath)) {
+        checkpoint.activeLogPath = disk.activeLogPath;
+      }
+    } catch (e) { /* 磁盘 checkpoint 读不到/损坏则用内存值 */ }
     const dir = path.dirname(CHECKPOINT);
     if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
     const tmp = CHECKPOINT + '.tmp';
@@ -204,17 +233,18 @@ function parseLine(line) {
   // lzt 的消息
   const inMatch = line.match(RE_IN);
   if (inMatch) {
-    lastIn = { text: inMatch[1].trim(), time: logTime };
+    // 持久化到 checkpoint.pendingLzt——即使无 cyx 回复也能单独落库，watch 重启也不丢
+    checkpoint.pendingLzt = { text: inMatch[1].trim(), time: logTime };
     return null;
   }
 
   // cyx 的回复
-  if (!lastIn) return null;
+  if (!checkpoint.pendingLzt) return null;
   const outText = extractOutboundText(line);
   if (!outText) return null;
 
-  const pair = { lzt: lastIn.text, lztTime: lastIn.time, cyx: outText, cyxTime: logTime };
-  lastIn = null;
+  const pair = { lzt: checkpoint.pendingLzt.text, lztTime: checkpoint.pendingLzt.time, cyx: outText, cyxTime: logTime };
+  checkpoint.pendingLzt = null;
   return pair;
 }
 
@@ -236,10 +266,11 @@ function appendToLog(pair) {
     return `${now.getFullYear()}-${String(now.getMonth()+1).padStart(2,'0')}-${String(now.getDate()).padStart(2,'0')} ${String(now.getHours()).padStart(2,'0')}:${String(now.getMinutes()).padStart(2,'0')}`;
   }
 
+  const active = getActiveLogPath();
   // 读现有内容（只读，不修改已写内容）
   let content = '';
   try {
-    if (fs.existsSync(CONV_LOG)) content = fs.readFileSync(CONV_LOG, 'utf8');
+    if (fs.existsSync(active)) content = fs.readFileSync(active, 'utf8');
   } catch (e) { /* 文件不存在则重头写 */ }
 
   const todayHeader = `## ${dateStr}`;
@@ -249,19 +280,47 @@ function appendToLog(pair) {
   }
 
   const lztTs = pair.lztTime || tsNow();
-  const cyxTs = pair.cyxTime || tsNow();
-  newContent += `[${lztTs}] **lzt**: ${pair.lzt}\n[${cyxTs}] **cyx**: ${pair.cyx}\n\n`;
+  let entry = `[${lztTs}] **lzt**: ${pair.lzt}\n`;
+  // 无回复的最后一句：只写 lzt 单条，不写 cyx
+  if (pair.cyx) {
+    const cyxTs = pair.cyxTime || tsNow();
+    entry += `[${cyxTs}] **cyx**: ${pair.cyx}\n`;
+  }
+  newContent += entry + '\n';
 
   // 原子写入：读-追加-写临时文件-rename
-  const tmpPath = CONV_LOG + '.tmp';
+  const tmpPath = active + '.tmp';
   fs.writeFileSync(tmpPath, content + newContent, 'utf8');
-  fs.renameSync(tmpPath, CONV_LOG);
+  fs.renameSync(tmpPath, active);
 
   checkpoint.unDistilled++;
   const timeStr = now.toLocaleString('zh-CN', { timeZone: 'Asia/Shanghai' });
-  console.log(`[watch] ${timeStr} — #${checkpoint.unDistilled} 已追加: lzt("${pair.lzt.slice(0, 20)}...") → cyx("${pair.cyx.slice(0, 20)}...")`);
+  const cyxPreview = pair.cyx ? ` → cyx("${pair.cyx.slice(0, 20)}...")` : '（无回复，单独落库）';
+  console.log(`[watch] ${timeStr} — #${checkpoint.unDistilled} 已追加: lzt("${pair.lzt.slice(0, 20)}...")${cyxPreview}`);
 
   return true;
+}
+
+// === 无回复落库：lzt 消息等不到 cyx 回复时单独落库（不丢最后一句） ===
+const PENDING_FLUSH_MS = 3 * 60 * 1000; // 3 分钟无回复即视为"最后一句"
+
+function pendingAgeMs(p) {
+  if (!p || !p.time) return null;
+  const t = new Date(p.time.replace(' ', 'T')).getTime();
+  return Number.isFinite(t) ? Date.now() - t : null;
+}
+
+function flushPendingLzt(force) {
+  const p = checkpoint.pendingLzt;
+  if (!p) return;
+  const age = pendingAgeMs(p);
+  if (!force && (age === null || age < PENDING_FLUSH_MS)) return;
+  const pair = { lzt: p.text, lztTime: p.time, cyx: null, cyxTime: null };
+  if (appendToLog(pair)) {
+    console.log(`[watch] 无回复的 lzt 消息单独落库: "${p.text.slice(0, 40)}"`);
+  }
+  checkpoint.pendingLzt = null;
+  saveCheckpoint();
 }
 
 // === 多文件扫描（checkpoint 驱动） ===
@@ -335,7 +394,14 @@ function scan() {
     }
   }
 
-  if (anyNew) saveCheckpoint();
+  // 待落库的 lzt 消息也持久化（无回复时下一次 scan 按阈值落库）
+  if (anyNew || checkpoint.pendingLzt) saveCheckpoint();
+
+  // 无回复的最后一句：超过阈值单独落库（不丢 lzt 的收尾话）
+  flushPendingLzt(false);
+
+  // 换本检查（章节断点驱动，v0.2）
+  maybeRoll();
 
   // 检查 distill 触发
   checkDistill();
@@ -446,8 +512,9 @@ function checkDistill() {
 // 获取对话日志中最后一条消息的时间戳
 function getLastMessageTime() {
   try {
-    if (!fs.existsSync(CONV_LOG)) return null;
-    const content = fs.readFileSync(CONV_LOG, 'utf8');
+    const active = getActiveLogPath();
+    if (!fs.existsSync(active)) return null;
+    const content = fs.readFileSync(active, 'utf8');
     const lines = content.split('\n');
     // 从后往前找最近一条带时间戳的行
     for (let i = lines.length - 1; i >= 0; i--) {
@@ -456,6 +523,65 @@ function getLastMessageTime() {
     }
     return null;
   } catch { return null; }
+}
+
+// === 换本：章节断点驱动（v0.2） ===
+// 活动日志路径：checkpoint.activeLogPath（缺省固定名 CONV_LOG），便于将来改名也跟随
+function getActiveLogPath() {
+  return (checkpoint && checkpoint.activeLogPath) || CONV_LOG;
+}
+
+// 换本触发条件（spec v0.2）：① 手动翻页标记 ② 软上限+静默断点 ③ 硬上限兜底
+function maybeRoll() {
+  const active = getActiveLogPath();
+  let stat = null;
+  try { stat = fs.statSync(active); } catch { return; }
+  if (!stat || stat.size === 0) return;
+
+  let reason = '';
+  let title = null;
+
+  // ① 手动翻页：logs/roll-trigger.txt 存在（内容为章节名）
+  if (fs.existsSync(ROLL_TRIGGER_FILE)) {
+    try { title = fs.readFileSync(ROLL_TRIGGER_FILE, 'utf8').trim() || null; } catch (e) { /* 读不到就默认标题 */ }
+    try { fs.unlinkSync(ROLL_TRIGGER_FILE); } catch (e) { /* 已删 */ }
+    reason = '手动翻页';
+  } else if (stat.size >= LOG_ROLL_HARD) {
+    reason = `硬上限 ${(stat.size / 1024 / 1024).toFixed(1)}MB`;
+  } else if (stat.size >= LOG_ROLL_SOFT) {
+    const last = getLastMessageTime();
+    if (last && (Date.now() - last) >= LOG_ROLL_SILENT_MS) {
+      reason = `软上限 ${(stat.size / 1024 / 1024).toFixed(1)}MB + 静默 ≥12h`;
+    }
+  }
+
+  if (!reason) return;
+  console.log(`[watch] 📖 触发换本 (${reason})`);
+  const roll = performRoll(title);
+  // 修复衔接丢内容 bug：performRoll 只更新磁盘 checkpoint，不同步 watch 内存。
+  // 若不立即同步，下一次 saveCheckpoint() 会用旧内存值覆盖磁盘的 lastRolledAt/rollCount，
+  // 使 distill "活动文件空→回读刚归档" 的兜底失效。立即同步内存并落盘，消除窗口。
+  if (roll) {
+    checkpoint.activeLogPath = active;
+    checkpoint.lastRolledAt = new Date().toISOString();
+    checkpoint.rollCount = roll.count;
+    saveCheckpoint();
+    spawnCard(roll.archivePath, title); // spec 第 2 步：章节卡后台生成，不阻塞心跳
+  }
+}
+
+// 后台启动章节卡生成（detached，不阻塞 watch 主循环）
+function spawnCard(archivePath, title) {
+  try {
+    const { spawn } = require('child_process');
+    const child = spawn(process.execPath,
+      [path.join(__dirname, 'chapter-card.js'), '--archive', archivePath, '--title', String(title || '')],
+      { detached: true, stdio: 'ignore' });
+    child.unref();
+    console.log('[watch] 📇 章节卡生成已后台启动');
+  } catch (e) {
+    console.error('[watch] 章节卡生成启动失败:', e.message);
+  }
 }
 
 // 检查 distill 进程是否还在运行
@@ -951,8 +1077,8 @@ async function healthCheck() {
 // === 启动 ===
 acquireLock();
 process.on('exit', releaseLock);
-process.on('SIGINT', () => { releaseLock(); process.exit(0); });
-process.on('SIGTERM', () => { releaseLock(); process.exit(0); });
+process.on('SIGINT', () => { flushPendingLzt(true); releaseLock(); process.exit(0); });
+process.on('SIGTERM', () => { flushPendingLzt(true); releaseLock(); process.exit(0); });
 
 console.log(`[watch] v2 开始监听 LLBot 日志...`);
 console.log(`[watch] 日志目录: ${LOG_DIRS.join(', ')}`);

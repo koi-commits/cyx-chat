@@ -627,14 +627,29 @@ function cqToArray(text) {
         segments.push({ type: 'image', data: { file } });
       }
     } else if (cqType === 'mface') {
+      // LLOneBot 不支持发送 mface（只能收不能发）——出站遇到一律转本地贴纸图或丢弃。
+      // 反查链路: pack_id:emoji_id → STICKER_INDEX 贴纸库条目 → packName-name → STICKER_ALIAS_MAP → 本地图片
       const packMatch = params.match(/pack_id=(\d+)/);
       const emojiMatch = params.match(/emoji_id=([a-f0-9]+)/i);
       const summaryMatch = params.match(/summary=([^,\]]+)/);
-      const seg = { type: 'mface', data: {} };
-      if (packMatch) seg.data.emoji_package_id = parseInt(packMatch[1], 10);
-      if (emojiMatch) seg.data.emoji_id = emojiMatch[1];
-      if (summaryMatch) seg.data.summary = summaryMatch[1];
-      segments.push(seg);
+      const packId = packMatch ? packMatch[1] : null;
+      const emojiId = emojiMatch ? emojiMatch[1] : null;
+      let converted = false;
+      if (packId && emojiId) {
+        const libEntry = STICKER_INDEX.get(`${packId}:${emojiId}`);
+        if (libEntry && libEntry.packName && libEntry.name) {
+          const imgPath = STICKER_ALIAS_MAP.get(`${libEntry.packName}-${libEntry.name}`);
+          if (imgPath) {
+            segments.push({ type: 'image', data: { file: imgPath } });
+            console.log(`[filter] outbound mface → 本地贴纸图: ${libEntry.packName}-${libEntry.name}`);
+            converted = true;
+          }
+        }
+      }
+      if (!converted) {
+        const summary = summaryMatch ? summaryMatch[1] : '';
+        console.log(`[filter] outbound mface 无法转本地贴纸, 已丢弃 (pack_id=${packId || '?'}, emoji_id=${emojiId || '?'}, summary=${summary.slice(0, 20)})`);
+      }
     }
 
     lastIndex = CQ_RE.lastIndex;
@@ -869,8 +884,17 @@ function processOutbound(raw, cc) {
         if (!Array.isArray(msg.params.message)) {
           msg.params.message = [{ type: 'text', data: { text: msg.params.message || '' } }];
         }
+        // 去重：cqToArray 里 mface→image 可能已注入同一张图，避免同一贴纸发两次
+        const existingFiles = new Set(
+          msg.params.message.filter(s => s.type === 'image' && s.data.file).map(s => s.data.file)
+        );
         for (const img of stickerImages) {
+          if (existingFiles.has(img)) {
+            console.log(`[filter] 贴纸去重跳过: ${img}`);
+            continue;
+          }
           msg.params.message.push({ type: 'image', data: { file: img } });
+          existingFiles.add(img);
         }
       }
     }
