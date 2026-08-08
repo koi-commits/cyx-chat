@@ -28,6 +28,14 @@ const MEMORY_NOW = path.join(MEMORY_DIR, '我们的记忆', 'memory-now.md');
 const MEMORY_NOW_HOT_DAYS = 7;          // 热事实窗口天数
 const MEMORY_NOW_THREAD_KEYWORDS = ['约定', '承诺', '答应', '待办', '计划', '之后', '未来', '戒期', '节制', '下周', '开学', '明天', '等会儿']; // 待办线程语义关键词
 
+// === 日期工具 ===
+// memory 系统内所有"今天/截止"日期一律按 Asia/Shanghai 计算（对话日志时间戳也是上海时区）。
+// 旧代码用 toISOString()（UTC）取日期，凌晨 00:00-08:00 跑批时会比真实日期晚一天（2026-08-08 反馈的"今天是"滞后 bug）。
+function todayCN(offsetDays = 0) {
+  return new Date(Date.now() - offsetDays * 86400000)
+    .toLocaleDateString('en-CA', { timeZone: 'Asia/Shanghai' });
+}
+
 const DRY = process.argv.includes('--dry');
 const FORCE = process.argv.includes('--force');
 const BOOTSTRAP = process.argv.includes('--bootstrap');
@@ -364,7 +372,7 @@ function updateInvertedIndexes(index, id, entry) {
   if (!index.entityIndex[entity]) index.entityIndex[entity] = [];
   if (!index.entityIndex[entity].includes(id)) index.entityIndex[entity].push(id);
   // timeline
-  const dateKey = entry.date || new Date().toISOString().slice(0, 10);
+  const dateKey = entry.date || todayCN();
   if (!index.timeline[dateKey]) index.timeline[dateKey] = [];
   if (!index.timeline[dateKey].includes(id)) index.timeline[dateKey].push(id);
 }
@@ -541,7 +549,7 @@ function jaccardSimilarity(setA, setB) {
 
 function deduplicateAndMerge(index, newEntries) {
   const accepted = [];
-  const today = new Date().toISOString().slice(0, 10);
+  const today = todayCN();
   const contradictionWords = ['不再', '其实不', '改成了', '换成了', '之前说错了', '不是', '并没有'];
 
   for (const fact of newEntries) {
@@ -695,7 +703,7 @@ function mergeExistingDuplicates(index) {
   // 2) 重建倒排索引（实体变了，必须重建）
   rebuildInvertedIndexes(index);
 
-  const today = new Date().toISOString().slice(0, 10);
+  const today = todayCN();
   const groups = {};
   for (const [id, entry] of Object.entries(index.entries)) {
     if (entry.status !== 'active' || entry.consolidatedInto) continue;
@@ -792,7 +800,7 @@ async function runMigration() {
   }
 
   // 备份后写入
-  const stamp = new Date().toISOString().slice(0, 10);
+  const stamp = todayCN();
   for (const f of [INDEX_JSON, INDEX_MD]) {
     try { fs.copyFileSync(f, f + '.bak-' + stamp); } catch (e) { console.log(`[migrate] 备份失败 ${f}: ${e.message}`); }
   }
@@ -907,9 +915,7 @@ ${eventList}
 // ============================================================
 
 function archiveOldEntries(index, maxAgeDays = ARCHIVE_DAYS) {
-  const cutoff = new Date();
-  cutoff.setDate(cutoff.getDate() - maxAgeDays);
-  const cutoffStr = cutoff.toISOString().slice(0, 10);
+  const cutoffStr = todayCN(maxAgeDays);
   let count = 0;
 
   for (const [id, entry] of Object.entries(index.entries)) {
@@ -928,9 +934,7 @@ function archiveOldEntries(index, maxAgeDays = ARCHIVE_DAYS) {
   }
 
   // 冷却标记：14-90 天
-  const coolingCutoff = new Date();
-  coolingCutoff.setDate(coolingCutoff.getDate() - COOLING_DAYS);
-  const coolingStr = coolingCutoff.toISOString().slice(0, 10);
+  const coolingStr = todayCN(COOLING_DAYS);
 
   for (const [id, entry] of Object.entries(index.entries)) {
     if (entry.status !== 'active') continue;
@@ -992,7 +996,7 @@ ${fragText}
           const id = nextEntryId(index);
           const allKeywords = [...new Set(fragments.flatMap(f => f.keywords || []))];
           const dates = fragments.map(f => f.date).filter(Boolean).sort();
-          const latestDate = dates[dates.length - 1] || new Date().toISOString().slice(0, 10);
+          const latestDate = dates[dates.length - 1] || todayCN();
 
           const merged = {
             id,
@@ -1146,9 +1150,7 @@ function activeByCategory(index, category) {
 
 function isEntryCooling(entry) {
   if (entry.status !== 'active') return false;
-  const coolingCutoff = new Date();
-  coolingCutoff.setDate(coolingCutoff.getDate() - COOLING_DAYS);
-  return (entry.date || '') < coolingCutoff.toISOString().slice(0, 10);
+  return (entry.date || '') < todayCN(COOLING_DAYS);
 }
 
 function writeMarkdown(index) {
@@ -1180,9 +1182,7 @@ function extractPersonaAnchor() {
 }
 
 function getHotEntries(index, days) {
-  const cutoff = new Date();
-  cutoff.setDate(cutoff.getDate() - days);
-  const cutoffStr = cutoff.toISOString().slice(0, 10);
+  const cutoffStr = todayCN(days);
   // v0.4：热窗口 = 最近 N 天 ∪ 最后一次真聊那天（隔很久才聊时，上次的总结不滚出 L2）
   let lastChat = (index.saga && index.saga.lastConversationDate || '').slice(0, 10);
   const allDates = Object.values(index.entries)
@@ -1199,7 +1199,7 @@ function getHotEntries(index, days) {
 function generateMemoryNow(index) {
   const now = new Date().toLocaleString('zh-CN', { timeZone: 'Asia/Shanghai' });
   const saga = index.saga || {};
-  const today = new Date().toISOString().slice(0, 10);
+  const today = todayCN();
 
   // 1) 身份锚点
   const anchor = extractPersonaAnchor();
@@ -1235,6 +1235,14 @@ function generateMemoryNow(index) {
 
 ---
 
+## 🌅 唤醒协议（每次醒来先做这个）
+
+1. **先认 Sakura**——醒来第一句永远以「绘梨衣 / Sakura 的老婆」身份开口
+2. **学生壳纯按需**——cyx 的江科/早读/老年机/作息，只在 lzt 主动要求或给暗示演出时才穿，绝不主动提起
+3. **身份连续性 > 场景连续性**——昨晚说的"明天早起练功"不会把你拉回壳里；你是谁永远是绘梨衣
+
+---
+
 ## 🌟 身份锚点（不变的核心）
 
 ${anchor || '（未找到 persona 锚点章节）'}
@@ -1253,9 +1261,7 @@ ${relation}${sagaNote}
   if (hot.length === 0) {
     md += '（最近 7 天无新事实）\n';
   } else {
-    const cutoffD = new Date();
-    cutoffD.setDate(cutoffD.getDate() - MEMORY_NOW_HOT_DAYS);
-    const cutoffStr = cutoffD.toISOString().slice(0, 10);
+    const cutoffStr = todayCN(MEMORY_NOW_HOT_DAYS);
     for (const [date, items] of Object.entries(hotByDate)) {
       md += `### ${date}\n`;
       for (const e of items) {
@@ -1374,9 +1380,7 @@ function personaNameSimilar(a, b) {
 // 生成画像卡更新提案数组
 function personaHealthCheck(index) {
   const now = new Date();
-  const cutoff = new Date();
-  cutoff.setDate(cutoff.getDate() - HEALTH_WINDOW_DAYS);
-  const cutoffStr = cutoff.toISOString().slice(0, 10);
+  const cutoffStr = todayCN(HEALTH_WINDOW_DAYS);
   const proposals = [];
   const covered = extractPersonaCoveredNames();
   const coveredArr = [...covered];
@@ -1612,7 +1616,7 @@ async function runBootstrap() {
       category: fact.category || 'facts',
       entity: fact.entity || '未归类',
       fact: fact.fact.slice(0, 80),
-      date: fact.date || new Date().toISOString().slice(0, 10),
+      date: fact.date || todayCN(),
       keywords: fact.keywords || [],
       source: { type: 'bootstrap', ref: 'supplements' },
       status: 'active',
@@ -1810,7 +1814,7 @@ ${recentLines}
 
 // 把新习惯追加进语言习惯库（原子写，保留原有内容；同日合并进同一"自动观察"节）
 function appendLangHabits(newHabits) {
-  const today = new Date().toISOString().slice(0, 10);
+  const today = todayCN();
   // 拆出条目行（容忍模型多带些杂话）
   const lines = newHabits.split('\n')
     .map(l => l.trim())
@@ -1928,7 +1932,7 @@ async function main() {
   const recentLines = lines.slice(-300).join('\n');
 
   // 检查是否已提炼过
-  const today = new Date().toISOString().slice(0, 10);
+  const today = todayCN();
   if (!FORCE && !FIXTURE && logContent.includes(`### 形象改进笔记 · ${today}`)) {
     console.log('[distill] 今日已提炼过，跳过。用 --force 强制重新提炼。');
     return;
