@@ -73,6 +73,11 @@ const SAGA_MAX_GAP_DAYS = 7;       // saga 更新时间天花板
 const SAGA_COLD_START_HOURS = 12;  // 冷启动 saga 补偿阈值
 const SAGA_EVENT_THRESHOLD = 20;   // 累积事件数触发 saga 更新
 const IN_PROGRESS_HOURS = 6;       // 最近对话在此时间内 → saga 标 [进行中]
+// v0.4.3：saga 质量守卫（2026-08-08 退化事故：模型把 100+ 条事件摆烂成单条 85 字旧事）
+const SAGA_MAX_INPUT_EVENTS = 40;  // 输入剪枝：喂给模型的关系事件上限（事件过多→摆烂抓单条）
+const SAGA_MIN_OUTPUT_LEN = 150;   // 输出下限：低于此长度视为退化（事故输出仅 85 字）
+const SAGA_COVER_SHARED = 3;       // 覆盖率 bigram 阈值：与输出共享 ≥N 个 bigram 算"覆盖了这条事件"
+const SAGA_MIN_COVERED = 3;        // 覆盖下限：输出至少覆盖 N 条事件，否则视为单事件改写
 
 // 关系重大事件关键词（触发即时 saga 更新）
 const RELATIONSHIP_KEYWORDS = [
@@ -133,7 +138,7 @@ function isMilestone(entry) {
 // === 约定类 canonical 合并（v0.4）===
 // 病根：durable 约定（安全词/戒期/家规…）被反复重申 → 每次重申都被当成新事实再存一条。
 // 只并"纯重申"（主角是约定本身、短句、不掺别的主角）；顺带提/复合（剧本/赌约/活动/性关系…）不并。
-const CANON_AGREEMENT_NOUNS = ['安全词', '戒期', '家规', '底线', '铁底线', '兑换券', '暗号', '铁律'];
+const CANON_AGREEMENT_NOUNS = ['安全词', '戒期', '家规', '底线', '铁底线', '兑换券', '暗号', '铁律', '节制', '节制期', '平凡期', '平淡期'];
 // 复合主题词：事实里出现说明主角不是约定本身 → 不进 canonical
 const CANON_COMPOUND_TOPICS = [
   '剧本', '赌约', '较量', '扮演', '剧情', '活动', '结婚', '计划',
@@ -145,6 +150,30 @@ const CANON_COMPOUND_TOPICS = [
 const AGREEMENT_CHANGE_WORDS = ['改成', '换成', '改为', '取消', '废除', '不再是', '调整为'];
 // 剥离日期/实体前缀后，短句才算"纯重申"
 const PURE_RESTATE_MAX_LEN = 28;
+
+// v0.4.2：约定名词别名——节制期 == 戒期（同一个时间段，只是叫法不同，e-392"8/5晚至下周三"与 e-424 history 同一时段），canonical 归一到戒期
+const AGREEMENT_NOUN_ALIAS = { '节制': '戒期', '节制期': '戒期', '平淡期': '平凡期' };
+// v0.4.2：内容锚——同约定名词下，共享内容锚≥1 视为同一约定的复述（无论长短/复合）。
+// 为什么不用相似度：bigram 对长复述实测只有 0.07~0.30（"戒期结束后双倍收账"vs"破戒双倍偿还"词面差异极大），
+// 关键词又被蒸馏切碎（"破戒需双|倍偿还"）不可靠——只能靠语义锚。
+const CONTENT_ANCHORS = [
+  // 戒期/收账 主题
+  '双倍', '收账', '偿还', '记账', '算账', '清心寡欲', '监督', '请喝', '奶茶',
+  // 角色扮演 主题
+  '角色扮演', '扮演', '剧本', '剧情', '勾引', '老师', '学生', 'sakura', '希希', '师生',
+  // 亲密规则（作内容词；名词本体如 安全词/底线 由 CANON_AGREEMENT_NOUNS 处理，不当锚——避免同名词自证重复误并）
+  // 注意：手表 不当锚——"安全词+手表"组合出现太普遍（任何带安全词一句的复合条目都含），会把安全词主条误并掉
+  '戴套', '喊停', '性行为',
+  // 平凡期 主题（关系状态标签 平凡期/平淡期 由 CANON_AGREEMENT_NOUNS 归一，沟通约定锚是核心共享内容）
+  '想到啥发啥',
+  // 真名/身份 主题（配合 PROPER_NOUN_ANCHORS：真名披露的复述——"廖章涛+真名"组合够独特，不会误并别的）
+  '廖章涛', '真名'
+];
+// v0.4.2：真名类专名——共享≥2内容锚且其中一个是专名，判近重复（约定名词机制覆盖不到的身份披露类）。
+// 只放真名/实名（廖章涛/李政泰/余璟瑶），不放昵称（Sakura/希希/绘梨衣 出现太普遍，会误并）。
+const PROPER_NOUN_ANCHORS = ['廖章涛', '李政泰', '余璟瑶'];
+// 复合长条目（多事实摘要）保护：超过此长度不进锚合并，避免把其中的独特事实一并吞掉
+const ANCHOR_MERGE_MAX_LEN = 60;
 
 // 命中哪些约定名词（子串去重：铁底线 命中时不单独算 底线）
 function matchAgreementNouns(text) {
@@ -168,6 +197,70 @@ function agreementKeyOf(text) {
   const dt = distinctiveText(text);
   if (!dt || dt.length > PURE_RESTATE_MAX_LEN) return null;
   return nouns[0];
+}
+
+// v0.4.2：时间尾巴守卫（宽松版）——命中"戒期结束后/第N天"等时间尾巴，且其后剩余实质内容 <4 字，
+// 才算"约定只是时间背景"（"戒期快结束了"/"戒期第4天破戒了"）；
+// "戒期结束后双倍收账"后面跟的是约定内容，不是背景，放行进合并。
+function timeTailGuardV2(text) {
+  for (const n of CANON_AGREEMENT_NOUNS) {
+    if (!(text || '').includes(n)) continue;
+    const m = new RegExp(n + '(快|即将|马上)?就?(结束|过后|期间|之前|之后|第\\d+[天次回夜])').exec(text);
+    if (m) {
+      const after = text.slice(m.index + m[0].length);
+      if (distinctiveText(after).length < 4) return true;
+    }
+  }
+  return false;
+}
+
+// 两文本都命中的内容锚（去重返回）
+function sharedContentAnchors(a, b) {
+  const la = (a || '').toLowerCase(), lb = (b || '').toLowerCase();
+  return CONTENT_ANCHORS.filter(x => la.includes(x) && lb.includes(x));
+}
+
+// v0.4.2：宽松约定键——恰好一个约定名词（别名归一）+ 非时间背景 → 返回归一键；否则 null。
+// 不做长短/复合限制（那是 agreementKeyOf 的严格版），配合共享内容锚在调用侧再筛。
+function agreementRestatementKeyOf(text) {
+  if (!text) return null;
+  const nouns = matchAgreementNouns(text);
+  if (nouns.length !== 1) return null;
+  if (timeTailGuardV2(text)) return null;
+  return AGREEMENT_NOUN_ALIAS[nouns[0]] || nouns[0];
+}
+
+// v0.4.2：展示层近似重复判定——共享约定名词（别名归一，多名词条目也能判）+ 共享内容锚≥1，
+// 或 bigram 高度相似。复合长条目（多事实摘要）长度守卫：任一方 >60 字 → 不判，避免把独特事实藏掉。
+// 与数据层合并（恰好一个名词）不同：展示层只看不藏，判得宽一点安全（原文都在索引里）。
+function isNearDuplicate(a, b) {
+  const ta = a.fact || '', tb = b.fact || '';
+  if (!ta || !tb) return false;
+  if (ta.length > ANCHOR_MERGE_MAX_LEN || tb.length > ANCHOR_MERGE_MAX_LEN) return false;
+  const na = matchAgreementNouns(ta).map(n => AGREEMENT_NOUN_ALIAS[n] || n);
+  const nb = matchAgreementNouns(tb).map(n => AGREEMENT_NOUN_ALIAS[n] || n);
+  if (na.length && nb.some(n => na.includes(n)) && sharedContentAnchors(ta, tb).length >= 1) return true;
+  // 真名/身份类复述：共享≥2内容锚且其中一个是真名专名 → 判近重复（如"告知真名廖章涛+保密"的多措辞变体）
+  const shared = sharedContentAnchors(ta, tb);
+  if (shared.length >= 2 && shared.some(x => PROPER_NOUN_ANCHORS.includes(x))) return true;
+  return factSimilarity({ fact: ta, keywords: a.keywords || [] }, { fact: tb, keywords: b.keywords || [] }) > 0.6;
+}
+
+// v0.4.3 展示层：纯称呼断言检测（residue-based）——"互称老婆/老公+通用亲密措辞"这类无区分度的断言折叠用。
+// 做法：先 distinctiveText 剥离日期/开头实体/标点，再删称呼词与通用关系措辞；无可识别内容 → 纯称呼断言。
+// 刻意保留的区分词（当作残渣，不删）：Sakura / 绘梨衣 / 希希 / 希希老师·学生 / 戒期 / 确立 等——含这些的条目保留。
+const PURE_ADDRESS_PHRASES = ['老婆', '老公', '相公', '大人', '小猫老婆', '吸猫的', '宝宝'];
+const PURE_GENERIC_FRAMING = ['互称', '以', '关系', '亲密', '处于', '恋人', '恋爱', '情侣', '伴侣', '确认', '明确', '与', '和', '及', '并', '为', '发展', '成', '在', '对话', '中', '的', '相互', '称呼', '彼此', '正式'];
+function isPureAddressAssertion(fact) {
+  if (!fact) return false;
+  if (fact.length > 80) return false; // 只折叠短断言，长条目不碰（温和）
+  const low = fact.toLowerCase();
+  if (!PURE_ADDRESS_PHRASES.some(w => low.includes(w))) return false; // 不含称呼词不判
+  let t = distinctiveText(low);
+  t = t.replace(/^[与和及于]?(cyx|lzt)/, ''); // 容差：distinctiveText 对 "cyx 与 lzt"（带空格）只剥开头主语，残留 "与lzt"，这里补剥
+  for (const w of PURE_ADDRESS_PHRASES) t = t.split(w).join('');
+  for (const w of PURE_GENERIC_FRAMING) t = t.split(w).join('');
+  return t === '';
 }
 
 // 事实文本归一化 + bigram 集合（中文相似度比关键词 Jaccard 更鲁棒）
@@ -210,6 +303,19 @@ function factSimilarity(a, b) {
   return bigJ;
 }
 
+// v0.4.2：victim 自带的历史（迁移链式合并时出现）也并入 keeper 的 history，时间线不丢
+function foldVictimHistory(keep, victim, today) {
+  if (!victim || !victim.history || !victim.history.length) return;
+  if (!keep.history) keep.history = [];
+  for (const h of victim.history) {
+    if (!h || !h.fact) continue;
+    if (!keep.history.some(x => x.fact === h.fact)) {
+      keep.history.push({ id: h.id || null, date: h.date || victim.date || today || '', fact: h.fact, source: h.source || null });
+    }
+  }
+  keep.history.sort((a, b) => (a.date || '').localeCompare(b.date || ''));
+}
+
 // 把一条被合并掉的事实追加进 keep 的 history（保留时间线，不丢信息）
 function appendHistory(keep, victim, today) {
   if (!keep.history) keep.history = [];
@@ -219,6 +325,8 @@ function appendHistory(keep, victim, today) {
   if (!keep.history.some(h => h.fact === fact)) {
     keep.history.push({ id: victim.id || null, date, fact, source: (victim.source && victim.source.ref) || null });
   }
+  // v0.4.2：victim 自带的历史（迁移链式）也并入，时间线不丢
+  foldVictimHistory(keep, victim, today);
   keep.history.sort((a, b) => (a.date || '').localeCompare(b.date || ''));
   keep.keywords = [...new Set([...(keep.keywords || []), ...(victim.keywords || [])])];
   if (date > (keep.date || '')) keep.date = date;   // 取最新发生日期
@@ -247,6 +355,7 @@ function mergeAgreementRestatement(entry, existing, today) {
     existing.keywords = [...new Set([...(existing.keywords || []), ...(entry.keywords || [])])];
     if ((entry.date || today) > (existing.date || '')) existing.date = entry.date || today;
     existing.updated = new Date().toISOString();
+    foldVictimHistory(existing, entry, today);   // v0.4.2：升级顶替时 entry 自带历史也并入
     return true;
   }
   appendHistory(existing, entry, today);
@@ -606,6 +715,26 @@ function deduplicateAndMerge(index, newEntries) {
         }
       }
 
+      // v0.4.2：同约定名词（别名归一）+ 共享内容锚 → 复述合并（长句/复合句也并；
+      // 时间尾巴守卫 + 复合长条目长度守卫 + 改动词守卫兜底）
+      const restateKey = agreementRestatementKeyOf(fact.fact);
+      const isChangeFact = AGREEMENT_CHANGE_WORDS.some(w => fact.fact.includes(w)) ||
+                           contradictionWords.some(w => fact.fact.includes(w));
+      if (restateKey && !isChangeFact &&
+          agreementRestatementKeyOf(existing.fact) === restateKey &&
+          (fact.fact || '').length <= ANCHOR_MERGE_MAX_LEN &&
+          (existing.fact || '').length <= ANCHOR_MERGE_MAX_LEN &&
+          sharedContentAnchors(fact.fact, existing.fact).length >= 1) {
+        isDuplicate = true;
+        const upgraded = mergeAgreementRestatement(
+          { id, date: fact.date || today, fact: fact.fact, keywords: fact.keywords, source: { ref: today } },
+          existing, today);
+        removeFromInvertedIndexes(index, existing.id, existing);
+        updateInvertedIndexes(index, existing.id, existing);
+        console.log(`[distill] 约定复述(锚)${upgraded ? '升级正身' : '并入历史'} ${existing.id}: "${fact.fact.slice(0, 30)}..."`);
+        break;
+      }
+
       // 同一实体 + 高相似度 → 重复：合并进现有条目，保留时间线
       if (sim > 0.6) {
         isDuplicate = true;
@@ -741,6 +870,45 @@ function mergeExistingDuplicates(index) {
     }
   }
 
+  // v0.4.2：同约定名词（别名归一）+ 共享内容锚 → 复述并页（补上面 A 的盲区：长句/复合句）。
+  // 时间尾巴守卫 + 复合长条目长度守卫 + 改动词守卫兜底。
+  for (const [entity, ids] of Object.entries(groups)) {
+    const byKey = {};
+    for (const id of ids) {
+      const e = index.entries[id];
+      if (!e || e.status !== 'active' || e.consolidatedInto) continue;
+      const k = agreementRestatementKeyOf(e.fact);
+      if (!k) continue;
+      if (!byKey[k]) byKey[k] = [];
+      byKey[k].push(e);
+    }
+    for (const [key, entries] of Object.entries(byKey)) {
+      if (entries.length < 2) continue;
+      const sorted = [...entries]
+        .sort((a, b) => (b.date || '').localeCompare(a.date || '') || (b.fact || '').length - (a.fact || '').length);
+      const keepers = [];
+      for (const e of sorted) {
+        if (e.status !== 'active' || e.consolidatedInto) continue;
+        if (AGREEMENT_CHANGE_WORDS.some(w => (e.fact || '').includes(w))) { keepers.push(e); continue; }
+        let target = null;
+        for (const kp of keepers) {
+          if ((e.fact || '').length > ANCHOR_MERGE_MAX_LEN || (kp.fact || '').length > ANCHOR_MERGE_MAX_LEN) continue;
+          if (sharedContentAnchors(e.fact, kp.fact).length >= 1) { target = kp; break; }
+        }
+        if (target) {
+          const upgraded = mergeAgreementRestatement(e, target, today);
+          e.status = 'merged';
+          e.consolidatedInto = target.id;
+          e.updated = new Date().toISOString();
+          merged++;
+          report.push(`  约定复述(锚)${upgraded ? '(升级)' : ''} ${target.id} ← ${e.id} [${entity}] · ${key}`);
+        } else {
+          keepers.push(e);
+        }
+      }
+    }
+  }
+
   for (const [entity, ids] of Object.entries(groups)) {
     if (ids.length < 2) continue;
     // 按 fact 长度降序 → 最完整的先当 keeper
@@ -859,9 +1027,24 @@ function shouldUpdateSaga(index, newFacts) {
 }
 
 async function generateSaga(index) {
-  const activeEvents = Object.values(index.entries)
-    .filter(e => e.status === 'active' && (e.category === 'events' || e.category === 'people'))
+  // v0.4.3 输入剪枝：只喂关系相关事件（关键词命中 / people 类 / 里程碑），超上限均匀抽样，
+  // 避免把全部活跃事件塞给模型——事件过多是模型摆烂抓单条的诱因。
+  const all = Object.values(index.entries)
+    .filter(e => e.status === 'active' && !e.consolidatedInto &&
+      (e.category === 'events' || e.category === 'people'))
     .sort((a, b) => (a.date || '').localeCompare(b.date || ''));
+
+  const isRelEvent = e =>
+    (e.keywords || []).some(k => RELATIONSHIP_KEYWORDS.some(w => k.includes(w))) ||
+    RELATIONSHIP_KEYWORDS.some(w => (e.fact || '').includes(w)) ||
+    e.category === 'people' || e.milestone || isMilestone(e);
+
+  let activeEvents = all.filter(isRelEvent);
+  if (activeEvents.length > SAGA_MAX_INPUT_EVENTS) {
+    const step = Math.ceil(activeEvents.length / SAGA_MAX_INPUT_EVENTS);
+    activeEvents = activeEvents.filter((_, i) => i % step === 0 || i === activeEvents.length - 1);
+    console.log(`[distill] saga 剪枝: ${all.filter(isRelEvent).length} → ${activeEvents.length} 条关系事件`);
+  }
 
   if (activeEvents.length === 0) {
     console.log('[distill] 无事件，跳过 saga 生成');
@@ -870,13 +1053,16 @@ async function generateSaga(index) {
 
   const eventList = activeEvents.map(e => `[${e.date}] ${e.fact} (${e.entity})`).join('\n');
 
-  const prompt = `你是 cyx 的关系观察者。以下是 cyx 和 lzt 之间按时间排列的关键事件。请用 300-500 字概括两人的关系弧线。
+  const prompt = `你是 cyx 的关系观察者。以下是 cyx 和 lzt 之间按时间排列的关键事件。请用 300-500 字概括两人的关系弧线，从关系开端讲到现在。
 
 要求：
-- 按时间顺序叙述，突出关系转折点
+- 按时间顺序叙述，从最开始（告白/相识）讲到最近，突出关系转折点
 - 关注关系状态的变化（朋友→暧昧→恋人，亲近/疏远，信任/矛盾）
+- 结尾必须落到【当前关系状态】：我们现在怎么互称、关系处于什么阶段、最近在经历什么
+- 称呼方向勿颠倒：你是 cyx（绘梨衣/希希），对方是 lzt（Sakura/Kaito）。叙述只说"我唤你Sakura"或"你唤我绘梨衣"，不要反着写
 - 语言自然，像是 cyx 自己在心里回顾，不是写报告
 - 如果最近的事件距今不到 ${IN_PROGRESS_HOURS} 小时，末尾加一句"[进行中]"
+- 全文至少 150 字，覆盖多件大事，不要只讲某一件事
 - 不要标题、不要格式标记、不要列表
 
 ===== 事件列表 =====
@@ -887,24 +1073,54 @@ ${eventList}
 
   try {
     const text = await callClaudeSmall(prompt, 1500);
-    if (text && text.trim()) {
-      // 判断是否需要 [进行中] 标记
-      const now = new Date();
-      const latestDate = activeEvents[activeEvents.length - 1]?.date;
-      let inProgress = false;
-      if (latestDate) {
-        const hoursSince = (now - new Date(latestDate)) / 3600000;
-        inProgress = hoursSince < IN_PROGRESS_HOURS;
-      }
-
-      index.saga = {
-        text: text.trim(),
-        updated: new Date().toISOString(),
-        inProgress,
-        lastConversationDate: latestDate || index.saga?.lastConversationDate
-      };
-      console.log(`[distill] saga 已更新 (${text.length} 字${inProgress ? ', 进行中' : ''})`);
+    const out = (text || '').trim();
+    if (!out) {
+      console.log('[distill] saga 输出为空，保留旧文');
+      return;
     }
+
+    // v0.4.3 质量守卫：退化输出拒收，保留旧文（长度过短 / 单事件改写）
+    // 实测：事故输出 85 字、仅与 1 条事件共享≥3 bigram；好弧线 >150 字、覆盖多条事件。
+    let rejected = '', reason = '';
+    if (out.length < SAGA_MIN_OUTPUT_LEN) {
+      rejected = '过短';
+      reason = `${out.length}字 < ${SAGA_MIN_OUTPUT_LEN}`;
+    } else {
+      const outSet = bigramSet(out);
+      let covered = 0;
+      for (const e of all) {
+        let shared = 0;
+        for (const b of bigramSet(e.fact)) if (outSet.has(b)) shared++;
+        if (shared >= SAGA_COVER_SHARED) covered++;
+      }
+      if (covered < SAGA_MIN_COVERED) {
+        rejected = '单事件改写';
+        reason = `仅覆盖 ${covered} 条事件`;
+      }
+    }
+
+    if (rejected) {
+      console.log(`[distill] ⚠️ saga 退化输出拒收（${rejected}: ${reason}），保留旧文并冷却`);
+      if (index.saga) index.saga.updated = new Date().toISOString(); // 冷却，防反复触发重试；待新事件积累再重试
+      return;
+    }
+
+    // 判断是否需要 [进行中] 标记
+    const now = new Date();
+    const latestDate = activeEvents[activeEvents.length - 1]?.date;
+    let inProgress = false;
+    if (latestDate) {
+      const hoursSince = (now - new Date(latestDate)) / 3600000;
+      inProgress = hoursSince < IN_PROGRESS_HOURS;
+    }
+
+    index.saga = {
+      text: out,
+      updated: new Date().toISOString(),
+      inProgress,
+      lastConversationDate: latestDate || index.saga?.lastConversationDate
+    };
+    console.log(`[distill] saga 已更新 (${out.length} 字${inProgress ? ', 进行中' : ''})`);
   } catch (e) {
     console.log(`[distill] saga 生成失败: ${e.message}`);
   }
@@ -1219,6 +1435,13 @@ function generateMemoryNow(index) {
     hotByDate[d].push(e);
   }
 
+  // 3.5) v0.4.3 纯称呼断言折叠：只留最长 1 条作代表，其余"互称老婆/老公+通用措辞"不展示（数据层不动）
+  const pureAddr = hot.filter(e => isPureAddressAssertion(e.fact));
+  const pureAddrRep = pureAddr.length
+    ? pureAddr.slice().sort((a, b) => (b.fact || '').length - (a.fact || '').length)[0]
+    : null;
+  if (pureAddr.length > 1) console.log(`[distill] 纯称呼断言折叠: ${pureAddr.length} → 1（保留 ${pureAddrRep.fact.slice(0, 30)}…）`);
+
   // 4) 待办线程：热事实中含未来语义关键词，或 saga 进行中
   const threads = hot.filter(e =>
     (e.keywords || []).some(k => MEMORY_NOW_THREAD_KEYWORDS.some(w => k.includes(w))) ||
@@ -1262,15 +1485,23 @@ ${relation}${sagaNote}
     md += '（最近 7 天无新事实）\n';
   } else {
     const cutoffStr = todayCN(MEMORY_NOW_HOT_DAYS);
+    // v0.4.2：已展示事实——近似重复跨日期/跨条目只展示一次（保留最新措辞当主条），消灭"主+子行"复读
+    const shownFacts = [];
+    const isShown = (fact, keywords) => shownFacts.some(s => isNearDuplicate({ fact, keywords }, s));
     for (const [date, items] of Object.entries(hotByDate)) {
       md += `### ${date}\n`;
       for (const e of items) {
+        // v0.4.3：纯称呼断言只保留代表（最长），其余折叠不展示
+        if (pureAddrRep && e !== pureAddrRep && isPureAddressAssertion(e.fact)) continue;
+        if (isShown(e.fact, e.keywords)) continue;
         const entityTag = e.entity && e.entity !== '未归类' ? ` \`${e.entity}\`` : '';
         md += `- ${e.fact}${entityTag}\n`;
-        // v0.4.1：约定页亮历史——热窗口内最近 ≤3 条历史子项（跳过与正身重复的）
+        shownFacts.push({ fact: e.fact, keywords: e.keywords || [] });
+        // v0.4.1：约定页亮历史——热窗口内最近 ≤3 条历史子项
+        // v0.4.2：历史子行与已展示事实近似（含自己的主条）→ 不显示，只保留真正新增的细节
         if (e.history && e.history.length) {
           const shown = e.history
-            .filter(h => h.date && h.date >= cutoffStr && h.fact && h.fact !== e.fact)
+            .filter(h => h.date && h.date >= cutoffStr && h.fact && h.fact !== e.fact && !isShown(h.fact, []))
             .sort((a, b) => (b.date || '').localeCompare(a.date || ''))
             .slice(0, 3);
           for (const h of shown) {
@@ -1289,9 +1520,14 @@ ${relation}${sagaNote}
   if (threads.length === 0) {
     md += '- （当前无明确待办线程）\n';
   } else {
+    // v0.4.2：线程区也按近重复去重（同名词+共享锚或高相似）；不同线程（双倍收账 vs 角色扮演）保留
+    const threadShown = [];
     for (const t of threads) {
+      if (pureAddrRep && t !== pureAddrRep && isPureAddressAssertion(t.fact)) continue;
+      if (threadShown.some(s => isNearDuplicate({ fact: t.fact, keywords: t.keywords || [] }, s))) continue;
       const date = t.date || '?';
       md += `- [${date}] ${t.fact}\n`;
+      threadShown.push({ fact: t.fact, keywords: t.keywords || [] });
     }
   }
 
@@ -2169,4 +2405,9 @@ ${recentLines}
   console.log(`[distill] 完成。runCount=${index.runCount}, 总条目=${Object.keys(index.entries).length}`);
 }
 
-main().catch(e => { console.error('[distill] 错误:', e.message); process.exit(1); });
+// 模块守卫：仅 CLI 直接运行时执行 main()。require 本文件（如测试复用内部函数）不触发蒸馏/写文件/调 API。
+if (require.main === module) {
+  main().catch(e => { console.error('[distill] 错误:', e.message); process.exit(1); });
+}
+// 供测试复用（纯函数，不执行 main）
+module.exports = { isPureAddressAssertion, generateMemoryNow, generateSaga, generateMarkdown, writeMarkdown, writeMemoryNow, distinctiveText, bigramSet, bigramJaccard, isNearDuplicate };
