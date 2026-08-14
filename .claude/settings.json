@@ -11,12 +11,14 @@
       "Skill(cyx-video)",
       "Skill(cyx-browser)",
       "Skill(cyx-docs)",
+      "Skill(cyx-physio)",
       "Bash(echo *)",
       "Bash(date *)",
       "Bash(ls *)",
       "Bash(cat *)",
       "Bash(wc *)",
-      "Bash(cc-connect *)"
+      "Bash(cc-connect *)",
+      "Bash(curl *)"
     ],
     "deny": [
       "Bash(rm *)",

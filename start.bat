@@ -15,18 +15,13 @@ echo ========================================
 echo.
 
 :: 0. 清理旧进程
-echo [0/5] 清理旧进程...
+echo [0/6] 清理旧进程...
 
-:: 防止双击多次启动
-if exist "pids\_startup.lock" (
-    for /f "tokens=2 delims=," %%a in ('type "pids\_startup.lock"') do (
-        tasklist /fi "PID eq %%a" /fo csv /nh 2>nul | findstr "%%a" >nul 2>&1
-        if not errorlevel 1 (
-            echo        ⚠️ 管道已在运行中！如需重启，先关闭已有进程
-            timeout /t 5 /nobreak >nul
-            exit /b 1
-        )
-    )
+:: 防止双击多次启动（端口探测 — 旧锁文件把时间戳当 PID，永远匹配不上，拦截已失效）
+for /f "tokens=5" %%a in ('netstat -ano ^| findstr ":3002.*LISTENING"') do (
+    echo        ⚠️ 管道已在运行中（端口 3002 已被 filter.js 占用）！如需重启，先关闭已有进程
+    timeout /t 5 /nobreak >nul
+    exit /b 1
 )
 
 :: 杀旧 filter.js / watch.js（PID 文件）
@@ -44,8 +39,9 @@ if exist "memory\sticker-collector.pid" (
 )
 
 :: 杀旧 Desktop / cc-connect / claude
+:: 只杀 cyx 专用 claude（cc-connect 的子进程），不杀用户自己的交互会话（2026-08-10 修复 LF + 全杀）
+powershell -NoProfile -Command "Get-CimInstance Win32_Process | Where-Object { $_.Name -eq 'claude.exe' -and $_.CommandLine -like '*cc-connect-system.md*' } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }" >nul 2>&1
 taskkill /f /im cc-connect.exe >nul 2>&1
-taskkill /f /im claude.exe >nul 2>&1
 taskkill /f /im llbot.exe >nul 2>&1
 taskkill /f /im pmhq-win-x64.exe >nul 2>&1
 taskkill /f /im QQ.exe >nul 2>&1
@@ -65,7 +61,9 @@ echo        清理完成
 echo.
 
 :: 1. LLBot qq-protocol（直接跑 node，不经过 Desktop → 无 PMHQ 注入）
-echo [1/5] 启动 LLBot qq-protocol...
+::    ⚠️ 本地视觉（Ollama）已从一键启动拆出（2026-08-12）：敏感内容精看 / 视频精读
+::    需要时单独双击 start-ollama.bat 拉起（用完 stop-ollama.bat 释放显存），平时不背 9GB
+echo [1/6] 启动 LLBot qq-protocol...
 
 :: 同步 auth_token 到两个 data 目录（防止 CWD 解析不一致）
 if exist "D:\LLBot\bin\llbot\data\auth_token.txt" (
@@ -82,49 +80,56 @@ echo        cyx-llbot 已启动（qq-protocol 直连，auth_token 登录）
 :: 等 llbot.js 初始化
 timeout /t 10 /nobreak >nul
 
-:: 2. 过滤器代理（去思考/工具/括号/状态栏）
-echo [2/5] 启动过滤器代理 :3002...
+:: 3. 过滤器代理（去思考/工具/括号/状态栏）
+echo [2/6] 启动过滤器代理 :3002...
 start "cyx-filter" /min "D:\nodejs\node.exe" "D:\Claude code\cyx-chat\proxy\filter.js"
 echo        cyx-filter 已启动（端口 3002）
 
 timeout /t 3 /nobreak >nul
 
-:: 3. cc-connect（消息桥接 → Claude Code）
-echo [3/5] 启动 cc-connect...
+:: 4. cc-connect（消息桥接 → Claude Code）
+echo [3/6] 启动 cc-connect...
 :: 模型由 config.toml 的 model 字段决定（当前 deepseek-v4-flash），此处不设 ANTHROPIC_MODEL
 start "cyx-cc" /min "D:\nodejs\cc-connect.cmd" -config "C:\Users\ko'i\.cc-connect\config.toml"
 echo        cyx-cc 已启动
 
-:: 4. 对话监听（自动记忆进化）
-echo [4/5] 启动对话监听 watch.js...
+:: 5. 对话监听（自动记忆进化）
+echo [4/6] 启动对话监听 watch.js...
 start "cyx-watch" /min "D:\nodejs\node.exe" "D:\Claude code\cyx-chat\memory\watch.js"
 echo        cyx-watch 已启动
 
-:: 5. 贴纸自动收集器
-echo [5/5] 启动贴纸收集器...
+:: 6. 贴纸自动收集器
+echo [5/6] 启动贴纸收集器...
 start "cyx-sticker" /min "D:\nodejs\node.exe" "D:\Claude code\cyx-chat\memory\sticker-collector.js"
 echo        sticker-collector 已启动
 
+:: 7. cyx-physio（生理感知 + 主动关怀）— filter :3003 已就绪后才拉起；core 注入/直达依赖 filter
+echo [6/6] 启动 cyx-physio...
+call "D:\Claude code\cyx-physio\start.bat"
+echo        cyx-physio 已启动（core :8090/:15801 + forwarder）
+
 echo.
 echo ========================================
-echo   全部 5 个进程已拉起！
+echo   全部 6 个进程已拉起！
 echo ========================================
 echo.
 echo 窗口说明：
 echo   cyx-llbot       — LLBot qq-protocol 直连（auth_token 登录，无 PMHQ）
-echo   cyx-filter      — 过滤器代理 :3002
+echo   cyx-filter      — 过滤器代理 :3002 / :3003
 echo   cyx-cc          — cc-connect 消息桥接
 echo   cyx-watch       — 对话监听 + 健康监控 + 自动记忆提炼
 echo   cyx-sticker     — 贴纸自动收集
+echo   cyx-physio      — 身体感知 core :8090 + 小米健康云 forwarder
 echo.
 echo 💡 提示：
 echo   - 关闭此窗口不影响运行（各进程独立最小化窗口）
 echo   - LLBot 自动登录由 watch.js 在 1 分钟内完成，无需手动操作
-echo   - 想要彻底关闭所有进程 → 双击 stop.bat
+echo   - 想要彻底关闭所有进程 → 双击 stop.bat（含 cyx-physio）
+echo   - 本地视觉（Ollama）已独立 → 需要敏感内容精看时双击 start-ollama.bat / 用完 stop-ollama.bat
 echo   - 不小心关了窗口 → 再双击 start.bat 即可，管道自动恢复
 echo ========================================
 echo. >>%LOG%
-echo 全部 5 个进程已拉起 >>%LOG%
+echo 全部 6 个进程已拉起 >>%LOG%
 
 timeout /t 10 /nobreak >nul
 exit

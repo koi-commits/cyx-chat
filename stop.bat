@@ -8,7 +8,7 @@ echo ========================================
 echo.
 
 :: 1. 贴纸收集器
-echo [1/5] 关闭贴纸收集器...
+echo [1/6] 关闭贴纸收集器...
 if exist "memory\sticker-collector.pid" (
     for /f "tokens=*" %%a in ('type "memory\sticker-collector.pid"') do (
         taskkill /f /pid %%a >nul 2>&1
@@ -18,7 +18,7 @@ if exist "memory\sticker-collector.pid" (
 echo        已关闭
 
 :: 2. 对话监听 watch.js
-echo [2/5] 关闭对话监听 watch.js...
+echo [2/6] 关闭对话监听 watch.js...
 if exist "memory\watch.pid" (
     for /f "tokens=*" %%a in ('type "memory\watch.pid"') do (
         taskkill /f /pid %%a >nul 2>&1
@@ -28,13 +28,14 @@ if exist "memory\watch.pid" (
 echo        已关闭
 
 :: 3. cc-connect + claude
-echo [3/5] 关闭 cc-connect + claude...
+echo [3/6] 关闭 cc-connect + claude...
+:: 只杀 cyx 专用 claude（cc-connect 的子进程），不杀用户自己的交互会话（2026-08-10 修复 LF + 全杀）
+powershell -NoProfile -Command "Get-CimInstance Win32_Process | Where-Object { $_.Name -eq 'claude.exe' -and $_.CommandLine -like '*cc-connect-system.md*' } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }" >nul 2>&1
 taskkill /f /im cc-connect.exe >nul 2>&1
-taskkill /f /im claude.exe >nul 2>&1
 echo        已关闭
 
 :: 4. 过滤器 filter.js
-echo [4/5] 关闭过滤器 filter.js...
+echo [4/6] 关闭过滤器 filter.js...
 if exist "proxy\filter.pid" (
     for /f "tokens=*" %%a in ('type "proxy\filter.pid"') do (
         taskkill /f /pid %%a >nul 2>&1
@@ -44,13 +45,21 @@ if exist "proxy\filter.pid" (
 echo        已关闭
 
 :: 5. LLBot（通过端口定位，精准杀）
-echo [5/5] 关闭 LLBot...
+echo [5/6] 关闭 LLBot...
 for /f "tokens=5" %%a in ('netstat -ano ^| findstr ":3001.*LISTENING"') do (
     taskkill /f /pid %%a >nul 2>&1
 )
 :: 备用：按 exe 名杀
 taskkill /f /im llbot.exe >nul 2>&1
 echo        已关闭
+
+:: 6. cyx-physio（生理感知 + 主动关怀）— 模块自治：走它自己的 stop.bat
+echo [6/6] 关闭 cyx-physio...
+call "D:\Claude code\cyx-physio\stop.bat"
+echo        已关闭
+
+:: 7. （Ollama 本地视觉已独立管理 2026-08-12：不再由本脚本触碰）
+::    关管道不会动它——要关本地视觉 / 腾显存，单独双击 stop-ollama.bat
 
 :: 释放端口（等待操作系统回收）
 echo.
