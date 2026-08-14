@@ -6,6 +6,7 @@ const crypto = require('crypto');
 const net = require('net');
 const http = require('http');
 const { spawn, execSync } = require('child_process');
+const { isDistillRunning: isDistillRunningByPid } = require('./distill-liveness');
 
 // === 单实例锁 ===
 const PID_FILE = path.join(__dirname, 'watch.pid');
@@ -593,16 +594,9 @@ function spawnCard(archivePath, title) {
   }
 }
 
-// 检查 distill 进程是否还在运行
+// 检查 distill 进程是否还在运行（issue 04：PID 文件判活，不再靠「系统里有没有 node 进程」）
 function isDistillRunning() {
-  try {
-    const result = execSync('tasklist /fi "IMAGENAME eq node.exe" /fo csv /nh', {
-      timeout: 3000, encoding: 'utf8'
-    });
-    // 简单检测：有 node.exe 在跑就行（不精确，但够用）
-    // 更精确的做法是读 PID 文件，但 spawn 的 child 我们没存 PID
-    return result.includes('node.exe');
-  } catch { return false; }
+  return isDistillRunningByPid(isAlive);
 }
 
 // === 启动时检查 — 条件④ ===
