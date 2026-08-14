@@ -26,9 +26,9 @@ npm install
 
 | 层 | 函数/逻辑 | 作用 |
 |---|----------|------|
-| 1. user_id 守卫 | `user_id === 0` → 直接丢弃 | 防止 cyx 回复系统消息（送达确认）导致 LLOneBot 报错 |
-| 2. 过滤 | `BAD_PREFIXES` + `BAD_CONTENT` | 丢弃 💭🔧🧾⚠️📬⏰ 开头或含日志/PowerShell/路径的消息 |
-| 3. 清洗 | `BRACKET_RE` + `FOOTER_RE` | 删除全角括号（动作描写）和 `**hash·out N·in M...**` 状态栏 |
+| 1. user_id 守卫 | `user_id === 0` → 直接丢弃；**例外**：`pendingInject` 活跃时改写 `user_id → 主人QQ(2677900455)` 继续送达。**⚠️ cyx 对注入的回复常拆成两条出站**：第一条 💭 开头的分析段（思考泄露）→ 不 resolve、不改写、直接 ack 丢弃（保持 pendingInject 等待关怀段）；第二条关怀段 → 提取文本（`cleanCareText` 剥英文分析前缀 + 状态栏）→ 改写送达 | 防止 cyx 回复系统消息（送达确认）导致 LLOneBot 报错；physio 主动关怀回复例外（切片 10）；2026-08-08 修复"分析段被当回复 resolve"bug |
+| 2. 过滤 | `DROP_PREFIXES` + `BAD_CONTENT` | 丢弃 🔧🧾⚠️---📬⏰ 开头或含日志/PowerShell/路径的消息；**💭 思考链放行**（issue 03，lzt 可见，不再丢） |
+| 3. 清洗 | sanitize.js（`sanitizeOutboundMessage()`） | 删除全角括号（动作描写）、状态栏、工具调用 JSON。`FOOTER_RE` 匹配 `\n*model · out N · in M cw C cr R · ctx P%`（新 statusline 格式，结尾 %，**两行含 cwd 路径**）及旧 `**hash·out N·in M**`——2026-08-08 由旧 `\n\n\*[^*]+\*$` 放宽为 `[\s\S]*` 剥到串尾；`TOOL_JSON_RE` 剥 `{"command":...}` 工具调用 JSON（issue 03 硬规则）。**array 出站**：逐 text 段剥 + 空段移除；净化逻辑抽到 sanitize.js 可独立测试，内部 try/catch 绝不 throw（fail-open 不丢消息） |
 | 4. Unicode 安全网 | `convertUnicodeEmoji()` | Unicode emoji → `[CQ:face,id=N]`（38 条映射），容忍模型忽略 CQ 码规则 |
 | 5. 贴纸别名 | `STICKER_ALIAS_RE` | `[贴纸:猫恋-晚安]` → 从 `STICKER_ALIAS_MAP` 查 file:/// 路径，从文本中移除标记 |
 | 6. 贴纸 NL 匹配 | `matchStickerNL()` | 自然语言匹配——贴纸名完整/子串 + 核心情绪词映射，分数优先+平局随机，不命中才触发 |
@@ -60,6 +60,7 @@ npm install
 | segment type | 转换结果 |
 |-------------|---------|
 | `image` | `[照片]` + 创建识别任务 → 坐标结构文本（区域分割+坐标边界+物体识别+属性标注，详见下文"照片坐标识别"） |
+| `video` | `[视频]` + 创建识别任务 → ffmpeg 抽 6 帧 3x2 拼图 → Qwen-VL 描述（详见下文"视频识别"） |
 | `market_face` / `mface` | 查 `STICKER_INDEX` → `[贴纸画面] 包名-名：描述`（有缓存）或 `[贴纸:包名-名]`（有库无水）或 `[贴纸:summary]`（未入库） |
 | `face` | 查 `FACE_MAP` → `[表情:名称]`，未知 face 原样保留 |
 
@@ -78,6 +79,16 @@ npm install
 - **Qwen-VL**（DashScope）：照片 → 坐标结构文本（区域分割+物体识别+属性标注+OCR）；不做情绪/评价/推断，只报告客观视觉事实
 - **贴纸**：Qwen-VL 识别画面 → 自然语言描述缓存（贴纸画面简单，坐标格式无收益）
 - **本地贴纸文件**：贴纸画面描述（首次识别后缓存到 `sticker-library.json` 的 `description` 字段）
+
+### 视频识别
+
+`video` segment → `[视频]` 占位 + `{type:'video', file, url}` 任务。`recognizeVideo()` 流程（30s 总超时，返回形状与照片一致，超时/失败走 `startAsyncFallback` 异步兜底补发）：
+
+1. **取文件** `fetchVideoFile()`：`data.file` 本地绝对路径 → OneBot `/get_file` API 拿本地路径/URL → `data.url` 下载临时文件 → LLBot 数据目录相对路径兜底
+2. **抽帧** `extractVideoMontage()`：ffmpeg 探测时长 → `fps=1/interval`（interval=max(1, 时长ms/6000)，最多 ~6 帧）→ `scale=480:-2` + `tile=3x2` 单命令出拼图（`-update 1` 单帧输出），临时目录用完即删
+3. **描述**：拼图 base64 → 复用 `describeImage()`（qwen-vl-plus，视频专用 prompt，200-400 字中文）→ `[视频 HH:MM]\n<描述>`
+
+依赖 ffmpeg（PATH 或 `CONFIG.ffmpegPath` 覆盖）。ffmpeg 8.1.2 位于 WinGet 包目录，`-update 1` 消除 image2 序列警告。2026-08-11 本地实测：12s 测试视频 → 1440×540 拼图 → qwen-vl-plus 正确识别"6 帧视频拼图"并描述帧间动态变化。
 
 ### 照片坐标识别
 
@@ -132,6 +143,25 @@ npm install
 ## 调试镜像（:3004）
 
 shelter-gateway 被动监听 cyx 发出的真实回复。`processOutbound` 处理完毕后广播到所有连接的 mirror 客户端。
+
+## 主动注入传输（:3003，切片 10）
+
+cyx-physio 服务侧主动关怀的出站通道——core 触发引擎 → 驱动 cyx 实时回应 → 改写送达主人。核心逻辑：
+
+- **对话活跃追踪**：`lastActivityAt` 在真实入站（`ll.on('message')`）与真实出站（`cc.on('message')` 转发点）各更新一次；`isConversationActive() = now - lastActivityAt < 15min`（`FILTER_ACTIVE_WINDOW_MS` 可覆盖，测试用）。**聊天中不插播**——对话活跃时主动消息不单独插播一条，靠 cyx 的 physio-now 快照自然融于回复。
+  - ✅ **已修复（切片 12 Bug A，2026-08-09）**：`noteActivity()` 只在真实消息出站（`send_private_msg`/`send_group_msg`）时触发——`cc.on('message')` 处加 `safeParseAction` 门控，非 send 帧（`get_login_info` 探测/心跳/系统帧回应等）**仍原样转发**给 LLBot（query/set API 不能丢）但不再刷新 `lastActivityAt`。修复前：cc-connect 重启后推 `[✔…]`/`⏰` 系统帧 → claude 自动回应 → 非 send 帧经 `processOutbound` line 964 fall-through 返回非 null → `noteActivity()` → 15 分钟假活跃 → 期间 realtime 注入全被 `conversation_active` 抑制且无库兜底。验证：cc-connect 重启 + `get_login_info` 探测 + 会话恢复全窗口内 `/inject/health` 36/36 采样 `active:false`（修复前同场景立刻翻 `active:true`）。
+- **pendingInject 调和**：注入后置 `pendingInject = {active, targetUser, resolve, timer}`；cyx 回复到达（user_id:0 出站）→ **跳过 💭 开头的分析段**（不 resolve，保持等待，分析段直接 ack 丢弃）→ 关怀段到达 → `cleanCareText`（剥英文分析前缀 + 状态栏行）→ 改写目标为主人 QQ + resolve，继续走正常出站管道（贴纸/CQ 转换不变）；超时（`FILTER_INJECT_REPLY_TIMEOUT_MS`，默认 20s）→ 清 pending → 迟到回复落到原 user_id:0 drop（无双送）。
+
+### :3003 HTTP 端点
+
+| 端点 | body | 响应 |
+|------|------|------|
+| `POST /inject` | `{scene, escalation, context, prompt, targetUser=2677900455, safety}` | `{status}`：`delivered{via:'realtime',text}`（cyx 回复已送达）/ `suppressed{reason:'busy'|'conversation_active'}` / `failed{reason:'no_cyx'|'timeout'|'no_prompt'}` |
+| `POST /send` | `{text, safety}` | `{status:'delivered'}` 或 `{status:'suppressed',reason:'conversation_active'}`（兜底文案直达，safety 恒发） |
+| `POST /replay` | `{text, userId}` | **卡死恢复回投**（watch.js checkStuckSession 用）— 把未回复的 lzt 消息作为真实入站重投给 cyx；cc-connect 未连时缓存 pendingReplay，重连后 15s 补投。**⚠️ userId 传数字串 `'2677900455'` 即可（内部 `Number()` 转换），构造的入站消息 user_id/self_id/message_id 全是 number**——字符串 user_id 会被 cc-connect 当系统消息路由进 default 会话，回复归 user_id:0 被丢（2026-08-10 根因） |
+| `GET /inject/health` | — | `{ccAlive, llAlive, active}`（core 每 30s 轮询翻转健康门卫）+ 切片 12 诊断字段 `{lastActivityAt, lastActivityAgeMs, activeWindowMs}`（定位"聊天中不插播"误抑制） |
+
+safety 消息恒注入恒发送（跳过对话活跃检查）——安全级永不抑制。
 
 ## PID 文件
 

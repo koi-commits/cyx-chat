@@ -4,7 +4,8 @@
   "description": "",
   "main": "index.js",
   "scripts": {
-    "test": "echo \"Error: no test specified\" && exit 1"
+    "test": "node --test sanitize.test.js",
+    "test:e2e": "node filter.e2e.test.mjs"
   },
   "keywords": [],
   "type": "commonjs",

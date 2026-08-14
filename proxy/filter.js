@@ -31,6 +31,7 @@ try {
 // 加载配置（DashScope API Key）
 const CONFIG_PATH = path.join(__dirname, 'config.json');
 const secrets = require('./secrets');
+const { sanitizeOutboundText, sanitizeOutboundMessage } = require('./sanitize');
 let CONFIG = {};
 try {
   CONFIG = JSON.parse(fs.readFileSync(CONFIG_PATH, 'utf8'));
@@ -202,7 +203,10 @@ let pendingInject = null; // {active, targetUser, resolve, timer}
 // pendingReplay：卡死恢复后待回投的真实用户消息（watch.js 卡死重启 → POST /replay；cc-connect 未连时缓存这里，重连后投递）
 let pendingReplay = null; // {text, userId}
 
-const BAD_PREFIXES = ['💭', '🔧', '🧾', '⚠️', '---', '📬', '⏰', '⏳'];
+// 思考链（💭）放行给 lzt 看（issue 03）；机器内部前缀丢弃。
+const DROP_PREFIXES = ['🔧', '🧾', '⚠️', '---', '📬', '⏰', '⏳'];
+// BAD_PREFIXES 含 💭：仅用于注入回复的「分析段」检测（pendingInject 等关怀段），主出站不再用它丢 💭。
+const BAD_PREFIXES = ['💭', ...DROP_PREFIXES];
 // 禁止泄露到 QQ 的内容模式（日志/笔记/PowerShell命令/内部路径）
 const BAD_CONTENT = [
   /\*\*lzt\*\*:/, /\*\*cyx\*\*:/,               // 对话日志格式
@@ -225,12 +229,7 @@ const BAD_CONTENT = [
   /dlclist.*(现状|还在|条目|看看|到底|被)/,         // "dlclist 里 NVE 的条目还在…"
   /onigiri\//,                                      // mods 目录路径引用
 ];
-const BRACKET_RE = /（[^）]*）/g;
-// 状态栏：*deepseek-v4-flash · out N · in M cw C cr R · ctx P%\n<工作目录>*（Claude Code 内置多行格式）
-// 或旧版 **hash · out N · in M**。判定：行首 `*` 且该行含 ·/out/ctx/cw/cr/hash → 从该行剥到串尾。
-// ⚠️ 2026-08-08 实测泄露格式是两行（第二行是 cwd 路径，如 \nD:/Claude code/cyx-chat*），
-// 旧正则 `\n\n\*[^*]+\*$` 要求尾部 *、`[^\n]*` 不跨行，两种都剥不掉 → 用 [\s\S]* 剥到串尾。
-const FOOTER_RE = /\n\*{1,2}[^\n]*(?:·|\b(?:out|ctx|cw|cr|hash)\b)[^\n]*[\s\S]*$/;
+// 状态栏/动作括号/工具 JSON 的剥除逻辑已抽到 sanitize.js（BRACKET_RE / FOOTER_RE / TOOL_JSON_RE 定义与净化都在那里，可独立测试）。
 const CQ_RE = /\[CQ:(face|image|mface),([^\]]+)\]/g;
 const STICKER_ALIAS_RE = /\[贴纸[:：]([^\]]+)\]/g;
 
@@ -1473,7 +1472,7 @@ function processOutbound(raw, cc) {
       }
       const text = msg.params?.message || '';
       const textStr = typeof text === 'string' ? text : JSON.stringify(text);
-      if (BAD_PREFIXES.some(p => textStr.startsWith(p))) {
+      if (DROP_PREFIXES.some(p => textStr.startsWith(p))) {
         console.log(`[filter] dropped prefix: ${textStr.slice(0, 40)}...`);
         cc.send(JSON.stringify({
           status: 'ok', retcode: 0, data: { message_id: 0 }, echo: msg.echo
@@ -1487,27 +1486,10 @@ function processOutbound(raw, cc) {
         }));
         return null;
       }
-      // 清洗状态栏/动作括号：string 直接剥；array 逐 text 段剥（cyx 回复可能以 array 格式到达，
-      // 状态栏在最后一个 text 段里）。⚠️ 不能对 array 调 .replace——会 throw → 落到底部 catch →
-      // return raw.toString()（未过滤原文含状态栏）→ 状态栏裸奔到 QQ。
-      if (typeof text === 'string') {
-        if (BRACKET_RE.test(text) || FOOTER_RE.test(text)) {
-          msg.params.message = text.replace(BRACKET_RE, '').replace(FOOTER_RE, '').trim();
-        }
-      } else if (Array.isArray(text)) {
-        msg.params.message = text
-          .map((s) => {
-            if (s && s.type === 'text' && typeof s.data?.text === 'string') {
-              const t = s.data.text;
-              if (BRACKET_RE.test(t) || FOOTER_RE.test(t)) {
-                return { ...s, data: { ...s.data, text: t.replace(BRACKET_RE, '').replace(FOOTER_RE, '').trim() } };
-              }
-            }
-            return s;
-          })
-          // 剥空的全状态栏 text 段不留占位（空文本段发到 QQ 会报 message 空）
-          .filter((s) => !(s && s.type === 'text' && !String(s.data?.text ?? '').trim()));
-      }
+      // 清洗状态栏/动作括号/工具 JSON：抽到 sanitize.js（可独立测试）。硬规则——状态栏 + 工具 JSON
+      // 异常路径也剥（TOOL_JSON_RE 加入净化链）；💭 思考链放行；fail-open（sanitize 内部 try/catch 原样
+      // 返回，绝不 throw）。sanitizeOutboundMessage 处理 string 与 array（逐 text 段剥 + 空段移除）。
+      msg.params.message = sanitizeOutboundMessage(text);
 
       // Unicode emoji → CQ face 安全网（模型经常忽略 CQ 码规则，输出 Unicode emoji）
       if (typeof msg.params.message === 'string' && msg.params.message.length > 0) {
