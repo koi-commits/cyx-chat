@@ -7,6 +7,7 @@
 const fs = require('fs');
 const path = require('path');
 const { writePid, releasePid } = require('./distill-liveness');
+const { fetchWithTimeout } = require('./fetch-timeout');
 
 const MEMORY_DIR = "C:/Users/ko'i/.claude/projects/D--Claude-code/memory";
 const CONV_LOG = path.join(MEMORY_DIR, '时间线', 'cyx-conversation-log.md');
@@ -372,7 +373,7 @@ const API_KEY = settings.env.ANTHROPIC_AUTH_TOKEN;
 const MODEL = 'deepseek-v4-flash';
 
 async function callClaude(prompt) {
-  const res = await fetch(`${BASE_URL}/v1/messages`, {
+  const res = await fetchWithTimeout(`${BASE_URL}/v1/messages`, {
     method: 'POST',
     headers: {
       'Content-Type': 'application/json',
@@ -394,7 +395,7 @@ async function callClaude(prompt) {
 
 // 小参数版本（分类/saga 等轻量调用）
 async function callClaudeSmall(prompt, maxTokens = 2000) {
-  const res = await fetch(`${BASE_URL}/v1/messages`, {
+  const res = await fetchWithTimeout(`${BASE_URL}/v1/messages`, {
     method: 'POST',
     headers: {
       'Content-Type': 'application/json',
