@@ -1,7 +1,9 @@
 // 分析 memory-index.json：实体分布 + 重复聚类（只读，不改文件）
 // 用法: node analyze-index.js
 const fs = require('fs');
-const INDEX_JSON = "C:/Users/ko'i/.claude/projects/D--Claude-code/memory/我们的记忆/memory-index.json";
+const path = require('path');
+const { paths } = require('../config/identity');
+const INDEX_JSON = path.join(paths.memoryDir, '我们的记忆', 'memory-index.json');
 
 const idx = JSON.parse(fs.readFileSync(INDEX_JSON, 'utf8'));
 const entries = Object.values(idx.entries);

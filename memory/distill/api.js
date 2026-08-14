@@ -3,9 +3,10 @@
 
 const fs = require('fs');
 const { fetchWithTimeout } = require('../fetch-timeout');
+const { paths } = require('../../config/identity');
 
 const settings = JSON.parse(fs.readFileSync(
-  "C:/Users/ko'i/.claude/settings.json", 'utf8'
+  paths.claudeSettings, 'utf8'
 ));
 const BASE_URL = settings.env.ANTHROPIC_BASE_URL || 'https://api.deepseek.com/anthropic';
 const API_KEY = settings.env.ANTHROPIC_AUTH_TOKEN;

@@ -8,6 +8,7 @@ const https = require('https');
 const stickerUtil = require('./sticker-util');
 const os = require('os');
 const { execFile } = require('child_process');
+const { qq } = require('../config/identity');
 
 // PID 文件（供 start.bat 精准杀进程，不伤及其他 node 进程）
 const PID_FILE = path.join(__dirname, 'filter.pid');
@@ -205,7 +206,7 @@ const RECONNECT_DELAYS = [1, 2, 4, 8, 16, 30]; // seconds, exponential backoff
 const INJECT_PORT = Number(process.env.FILTER_INJECT_PORT) || 3003;
 const INJECT_REPLY_TIMEOUT_MS = Number(process.env.FILTER_INJECT_REPLY_TIMEOUT_MS) || 45_000; // 等 cyx 回复的窗口（真实 cyx 带画像上下文，deepseek 首 token 可达 30s+；20s 实测会误超时）
 const ACTIVE_WINDOW_MS = Number(process.env.FILTER_ACTIVE_WINDOW_MS) || 15 * 60_000;          // 对话活跃判定窗口
-const KOI_QQ = '2677900455'; // 主人 QQ（physio 关怀消息送达目标）
+const KOI_QQ = qq.lzt; // 主人 QQ（physio 关怀消息送达目标，来源 config/identity.json）
 
 // 对话活跃追踪：主人与 cyx 最近 ACTIVE_WINDOW_MS 内有来往 → 主动关怀不单独插播（聊天中不插播）
 // 初始化 0（启动即"非活跃"）——重启/LLBot 重连后不误判为活跃，否则主动关怀通道重启后要瘫 15 分钟
@@ -397,7 +398,7 @@ function sendTimeUpdate() {
     message: [{ type: 'text', data: { text } }],
     raw_message: text,
     time: Math.floor(Date.now() / 1000),
-    self_id: '3981196346'
+    self_id: qq.cyx
   });
   try { cc.send(msg); } catch {}
 }
@@ -407,7 +408,7 @@ function sendTimeUpdate() {
 // 通过 OneBot HTTP API 获取图片 base64
 function getImageFromOneBot(fileId, selfId) {
   return new Promise((resolve, reject) => {
-    const body = JSON.stringify({ file: fileId, self_id: selfId || '3981196346' });
+    const body = JSON.stringify({ file: fileId, self_id: selfId || qq.cyx });
     const req = http.request({
       hostname: '127.0.0.1', port: 3001, path: '/get_image',
       method: 'POST', timeout: 15000,
@@ -812,7 +813,7 @@ function injectAsyncMessage(text, targetId, selfId) {
       message: [{ type: 'text', data: { text } }],
       raw_message: text,
       time: Math.floor(Date.now() / 1000),
-      self_id: selfId ? Number(selfId) : 3981196346,
+      self_id: selfId ? Number(selfId) : Number(qq.cyx),
       message_id: Date.now() + Math.floor(Math.random() * 1e6),
     });
     cc.send(msg);
@@ -930,7 +931,7 @@ async function recognizeImage(task, selfId) {
 // 通过 OneBot HTTP API 获取文件本地路径（视频等）
 function getFileFromOneBot(fileId, selfId) {
   return new Promise((resolve, reject) => {
-    const body = JSON.stringify({ file: fileId, self_id: selfId || '3981196346' });
+    const body = JSON.stringify({ file: fileId, self_id: selfId || qq.cyx });
     const req = http.request({
       hostname: '127.0.0.1', port: 3001, path: '/get_file',
       method: 'POST', timeout: 15000,
@@ -1702,7 +1703,7 @@ function buildUserMessage(text, userId) {
     message: [{ type: 'text', data: { text } }],
     raw_message: text,
     time: Math.floor(Date.now() / 1000),
-    self_id: 3981196346,
+    self_id: Number(qq.cyx),
     message_id: Date.now() + Math.floor(Math.random() * 1e6), // 数字唯一，防 cc-connect 去重
   };
 }
@@ -1797,7 +1798,7 @@ function connectUpstream() {
         // 1. 同步识别媒体（阻塞管道，每条消息最多等 15s）
         let fallbackTasks = [];
         if (tasks.length > 0) {
-          const selfId = msg.self_id || '3981196346';
+          const selfId = msg.self_id || qq.cyx;
           const targetId = userId;
           fallbackTasks = await resolveMediaSync(tasks, selfId, targetId);
 
@@ -1823,7 +1824,7 @@ function connectUpstream() {
 
         // 4. 异步兜底：超时/失败的任务后台继续 + 补发
         if (fallbackTasks.length > 0) {
-          const selfId = msg.self_id || '3981196346';
+          const selfId = msg.self_id || qq.cyx;
           for (const ft of fallbackTasks) {
             startAsyncFallback(ft, userId, selfId);
           }
@@ -1950,7 +1951,7 @@ wss.on('connection', (newCC) => {
             message: [{ type: 'text', data: { text: echoText } }],
             raw_message: echoText,
             time: Math.floor(Date.now() / 1000),
-            self_id: outMsg.params?.self_id || '3981196346'
+            self_id: outMsg.params?.self_id || qq.cyx
           });
           cc.send(echoMsg);
         }

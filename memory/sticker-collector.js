@@ -7,6 +7,7 @@ const https = require('https');
 const http = require('http');
 const crypto = require('crypto');
 const stickerUtil = require('../proxy/sticker-util');
+const { qq } = require('../config/identity');
 
 // === 配置 ===
 const ONEBOT_WS = 'ws://127.0.0.1:3001';
@@ -14,7 +15,7 @@ const STICKER_DIR = path.join(__dirname, '..', 'stickers', 'from-lzt');
 // issue 07：库文件统一走共享 LIBRARY_PATH（旧代码写成 memory/sticker-library.json，
 // 与 filter 读的 stickers/sticker-library.json 不是同一文件，收集了却从不入库）。
 const LIBRARY_FILE = stickerUtil.LIBRARY_PATH;
-const LZT_QQ = '2677900455';
+const LZT_QQ = qq.lzt;
 
 // === 单实例锁 ===
 const PID_FILE = path.join(__dirname, 'sticker-collector.pid');

@@ -7,6 +7,7 @@ const net = require('net');
 const http = require('http');
 const { spawn, execSync } = require('child_process');
 const { isDistillRunning: isDistillRunningByPid } = require('./distill-liveness');
+const { qq, paths } = require('../config/identity');
 
 // === 单实例锁 ===
 const PID_FILE = path.join(__dirname, 'watch.pid');
@@ -41,7 +42,7 @@ function releaseLock() {
 
 // === 配置 ===
 const LOG_DIRS = ['D:/LLBot/bin/llbot/data/logs', 'D:/LLBot/data/logs'];
-const MEMORY_DIR = "C:/Users/ko'i/.claude/projects/D--Claude-code/memory";
+const MEMORY_DIR = paths.memoryDir;
 const CONV_LOG = path.join(MEMORY_DIR, '时间线', 'cyx-conversation-log.md');
 const CHECKPOINT = path.join(__dirname, '..', 'logs', 'watch-checkpoint.json');
 
@@ -50,8 +51,8 @@ const LOG_ROLL_SOFT = 1 * 1024 * 1024;            // 软上限 1MB：达到后�
 const LOG_ROLL_HARD = 5 * 1024 * 1024;            // 硬上限 5MB：强制换本兜底
 const LOG_ROLL_SILENT_MS = 12 * 60 * 60 * 1000;   // 静默断点：12h 无新消息算一章收尾
 const ROLL_TRIGGER_FILE = path.join(__dirname, '..', 'logs', 'roll-trigger.txt'); // 手动翻页标记（内容为章节名）
-const LZT_QQ = '2677900455';
-const CYX_QQ = '3981196346';
+const LZT_QQ = qq.lzt;
+const CYX_QQ = qq.cyx;
 const DISTILL_SCRIPT = path.join(__dirname, 'distill.js');
 // 换本（章节滚动）逻辑复用自 roll-log.js，watch 与手动命令共用一套
 const { performRoll } = require('./roll-log.js');
@@ -721,13 +722,13 @@ function checkClaudeCode() {
 // === 模型配置日志 ===
 function logModelConfig() {
   try {
-    const ccConfig = fs.readFileSync('C:/Users/ko\'i/.cc-connect/config.toml', 'utf8');
+    const ccConfig = fs.readFileSync(paths.ccConfig, 'utf8');
     const modelMatch = ccConfig.match(/model\s*=\s*"([^"]+)"/);
     const ccModel = modelMatch?.[1] || '?';
     const resetMatch = ccConfig.match(/reset_on_idle_mins\s*=\s*(\d+)/);
     const idleMins = resetMatch?.[1] || '?';
 
-    const globalSettings = JSON.parse(fs.readFileSync('C:/Users/ko\'i/.claude/settings.json', 'utf8'));
+    const globalSettings = JSON.parse(fs.readFileSync(paths.claudeSettings, 'utf8'));
     const haikuModel = globalSettings.env?.ANTHROPIC_DEFAULT_HAIKU_MODEL || '(not set)';
     const sonnetModel = globalSettings.env?.ANTHROPIC_DEFAULT_SONNET_MODEL || '(not set)';
     const apiTimeout = globalSettings.env?.ANTHROPIC_TIMEOUT || '(not set)';
@@ -756,12 +757,12 @@ function restartCCConnect() {
 
   console.log('[watch] 🔧 尝试拉起 cc-connect...');
   try {
-    const lockFile = 'C:/Users/ko\'i/.cc-connect/.config.toml.lock';
+    const lockFile = paths.ccConfigLock;
     try { if (fs.existsSync(lockFile)) fs.unlinkSync(lockFile); } catch (e) { /* ignore */ }
 
     const child = spawn('D:/nodejs/node.exe', [
       'D:/nodejs/node_modules/cc-connect/run.js',
-      '-config', 'C:/Users/ko\'i/.cc-connect/config.toml'
+      '-config', paths.ccConfig
     ], { detached: true, stdio: 'ignore' });
     child.unref();
 
@@ -865,7 +866,7 @@ function restartFilter() {
 }
 
 // === 卡死检测 ===
-const CC_SESSIONS_DIR = 'C:/Users/ko\'i/.cc-connect/sessions';
+const CC_SESSIONS_DIR = paths.ccSessions;
 
 // 卡死恢复回投：把未回复的 lzt 消息 POST 到 filter.js :3003/replay，作为真实入站重投给新会话。
 // 背景：filter 的 recentInbound 在首次回放后已 splice 清空，恢复后新会话连上时 totalPending=0 → 不回放 → 消息丢。
@@ -958,7 +959,7 @@ function checkStuckSession() {
     try { execSync(`powershell -NoProfile -Command "Get-CimInstance Win32_Process | Where-Object { $_.Name -eq 'claude.exe' -and $_.CommandLine -like '*cc-connect-system.md*' } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }"`, { timeout: 10000, stdio: 'ignore' }); } catch {}
     try { execSync('taskkill /f /im cc-connect.exe', { timeout: 5000, stdio: 'ignore' }); } catch {}
 
-    const lockFile = 'C:/Users/ko\'i/.cc-connect/.config.toml.lock';
+    const lockFile = paths.ccConfigLock;
     try { if (fs.existsSync(lockFile)) fs.unlinkSync(lockFile); } catch {}
 
     try {
@@ -1095,7 +1096,7 @@ async function autoLoginLLBot(retries, delayMs) {
     await new Promise(r => setTimeout(r, delayMs));
     try {
       const result = await httpPost('127.0.0.1', 3080, '/api/quick-login',
-        JSON.stringify({ uin: '3981196346' }));
+        JSON.stringify({ uin: qq.cyx }));
       const data = JSON.parse(result);
       if (data.success) {
         console.log(`[watch] ✅ LLBot 自动登录成功`);

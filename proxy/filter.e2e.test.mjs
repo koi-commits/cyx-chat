@@ -10,13 +10,16 @@ import { spawn } from 'node:child_process';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { setTimeout as sleep } from 'node:timers/promises';
+import { readFileSync } from 'node:fs';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
+const identity = JSON.parse(readFileSync(join(__dirname, '..', 'config', 'identity.json'), 'utf8'));
 const LPORT = 3011;   // 假 LLOneBot（filter.js 上游）
 const CPORT = 3012;   // filter.js 监听（假 cc-connect 连这里）
 const IPORT = 3013;   // filter.js 注入 HTTP
 const MPORT = 3014;   // 镜像
-const KOI_QQ = '2677900455';
+const KOI_QQ = identity.qq.lzt;
+const CYX_QQ = identity.qq.cyx;
 const REPLY_TIMEOUT_MS = 800; // 生产 20s，测试压到 800ms
 const ACTIVE_WINDOW_MS = 800; // 生产 15min，测试压到 800ms（用后即衰）
 
@@ -160,7 +163,7 @@ async function main() {
     post_type: 'message', message_type: 'private', sub_type: 'friend',
     user_id: Number(KOI_QQ), sender: { user_id: Number(KOI_QQ), nickname: 'lzt' },
     message: [{ type: 'text', data: { text: '在吗' } }], raw_message: '在吗',
-    time: Math.floor(Date.now() / 1000), self_id: '3981196346',
+    time: Math.floor(Date.now() / 1000), self_id: CYX_QQ,
   });
   await sleep(250); // noteActivity 已触发（ll.on message 同步）
   const before2 = outbound.length;

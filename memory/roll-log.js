@@ -6,9 +6,10 @@
 // ⚠️ 路径常量与 watch.js 保持一致，改动时两边同步。
 const fs = require('fs');
 const path = require('path');
+const { paths } = require('../config/identity');
 
 // 路径可被环境变量覆盖（彩排/测试用，避免碰真实记忆库），缺省用固定路径
-const MEMORY_DIR = process.env.ROLL_MEMORY_DIR || "C:/Users/ko'i/.claude/projects/D--Claude-code/memory";
+const MEMORY_DIR = process.env.ROLL_MEMORY_DIR || paths.memoryDir;
 const CONV_LOG = path.join(MEMORY_DIR, '时间线', 'cyx-conversation-log.md');
 const CHECKPOINT = process.env.ROLL_CHECKPOINT || path.join(__dirname, '..', 'logs', 'watch-checkpoint.json');
 

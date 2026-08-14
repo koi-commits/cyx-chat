@@ -1,14 +1,17 @@
 // distill 拆分（M4.1）— 常量层：路径 / 数值阈值 / 词表 / CLI 标志 / 日期工具。
-// 只含数据与纯日期函数，不依赖其他模块（除 node 内置）。
+// 只含数据与纯日期函数；依赖 config/identity（路径真相源）+ node 内置。
 // 注意：本文件位于 memory/distill/，__dirname 比原 distill.js 深一层，CHECKPOINT 用 ROOT 归一。
 
 const fs = require('fs');
 const path = require('path');
 
+// 共享身份配置（M4.2）——ko'i 家目录路径收敛到 config/identity.json，消除硬编码漂移
+const { paths } = require('../../config/identity');
+
 // cyx-chat 仓库根（memory/distill/ → .. → memory/ → .. → cyx-chat/）
 const ROOT = path.join(__dirname, '..', '..');
 
-const MEMORY_DIR = "C:/Users/ko'i/.claude/projects/D--Claude-code/memory";
+const MEMORY_DIR = paths.memoryDir;
 const CONV_LOG = path.join(MEMORY_DIR, '时间线', 'cyx-conversation-log.md');
 const CHECKPOINT = path.join(ROOT, 'logs', 'watch-checkpoint.json');
 const SUPPLEMENTS = path.join(MEMORY_DIR, '我们的记忆', 'cyx-persona-supplements.md');

@@ -2,8 +2,9 @@
 // 缩略图可用（PNG），主文件被 QQ 加密暂不可用
 const fs = require('fs');
 const path = require('path');
+const { qq } = require('../config/identity');
 
-const MARKET_DIR = 'D:/Users/koi/Tencent Files/3981196346/nt_qq/nt_data/Emoji/marketface';
+const MARKET_DIR = path.join('D:/Users/koi/Tencent Files', qq.cyx, 'nt_qq', 'nt_data', 'Emoji', 'marketface');
 const OUT_DIR = path.join(__dirname, '..', 'stickers', 'favorites');
 const LIBRARY_FILE = path.join(__dirname, '..', 'stickers', 'sticker-library.json');
 

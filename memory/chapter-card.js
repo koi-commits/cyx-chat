@@ -7,14 +7,15 @@
 // 被 roll-log.js（手动翻页）同步调用、watch.js（自动换本）后台 spawn 调用。
 const fs = require('fs');
 const path = require('path');
+const { paths } = require('../config/identity');
 
 // 路径可被环境变量覆盖（彩排/测试用），缺省用固定路径——与 roll-log.js / watch.js 保持一致
-const MEMORY_DIR = process.env.ROLL_MEMORY_DIR || "C:/Users/ko'i/.claude/projects/D--Claude-code/memory";
+const MEMORY_DIR = process.env.ROLL_MEMORY_DIR || paths.memoryDir;
 const CARD_DIR = path.join(MEMORY_DIR, '时间线', '章节记忆卡');
 const INDEX_MD = path.join(MEMORY_DIR, '我们的记忆', 'memory-index.md');
 
 // === API 配置（来源与 distill.js 相同） ===
-const settings = JSON.parse(fs.readFileSync("C:/Users/ko'i/.claude/settings.json", 'utf8'));
+const settings = JSON.parse(fs.readFileSync(paths.claudeSettings, 'utf8'));
 const BASE_URL = settings.env.ANTHROPIC_BASE_URL || 'https://api.deepseek.com/anthropic';
 const API_KEY = settings.env.ANTHROPIC_AUTH_TOKEN;
 const MODEL = 'deepseek-v4-flash';

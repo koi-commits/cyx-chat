@@ -1,0 +1,14 @@
+{
+  "qq": {
+    "lzt": "2677900455",
+    "cyx": "3981196346"
+  },
+  "paths": {
+    "home": "C:/Users/ko'i",
+    "memoryDir": "C:/Users/ko'i/.claude/projects/D--Claude-code/memory",
+    "ccSessions": "C:/Users/ko'i/.cc-connect/sessions",
+    "ccConfig": "C:/Users/ko'i/.cc-connect/config.toml",
+    "ccConfigLock": "C:/Users/ko'i/.cc-connect/.config.toml.lock",
+    "claudeSettings": "C:/Users/ko'i/.claude/settings.json"
+  }
+}
