@@ -8,6 +8,7 @@ const fs = require('fs');
 const path = require('path');
 const { writePid, releasePid } = require('./distill-liveness');
 const { fetchWithTimeout } = require('./fetch-timeout');
+const { atomicWriteWithBackup, readLatestBackup } = require('./index-backup');
 
 const MEMORY_DIR = "C:/Users/ko'i/.claude/projects/D--Claude-code/memory";
 const CONV_LOG = path.join(MEMORY_DIR, '时间线', 'cyx-conversation-log.md');
@@ -419,32 +420,50 @@ async function callClaudeSmall(prompt, maxTokens = 2000) {
 //  索引管理
 // ============================================================
 
-function loadIndex() {
+// 补齐索引必要字段（读入的旧档/备份可能缺字段），返回同一对象。
+function normalizeIndex(idx) {
+  if (!idx.entries) idx.entries = {};
+  if (!idx.keywordIndex) idx.keywordIndex = {};
+  if (!idx.entityIndex) idx.entityIndex = {};
+  if (!idx.timeline) idx.timeline = {};
+  if (!idx.saga) idx.saga = { text: '', updated: null, inProgress: false, lastConversationDate: null };
+  if (typeof idx.runCount !== 'number') idx.runCount = 0;
+  if (!idx.stats) idx.stats = { totalEntries: 0, activeEntries: 0, archivedEntries: 0, byCategory: {} };
+  return idx;
+}
+
+function emptyIndex() {
+  return normalizeIndex({ version: 1, updated: null, entries: {}, keywordIndex: {}, entityIndex: {}, timeline: {}, runCount: 0 });
+}
+
+// indexPath 参数化，测试注入临时路径；默认读真实 INDEX_JSON。
+function loadIndex(indexPath = INDEX_JSON) {
+  const parse = () => {
+    const raw = fs.readFileSync(indexPath, 'utf8');
+    return normalizeIndex(JSON.parse(raw));
+  };
   try {
-    const raw = fs.readFileSync(INDEX_JSON, 'utf8');
-    const idx = JSON.parse(raw);
-    // 确保必要字段存在
-    if (!idx.entries) idx.entries = {};
-    if (!idx.keywordIndex) idx.keywordIndex = {};
-    if (!idx.entityIndex) idx.entityIndex = {};
-    if (!idx.timeline) idx.timeline = {};
-    if (!idx.saga) idx.saga = { text: '', updated: null, inProgress: false, lastConversationDate: null };
-    if (typeof idx.runCount !== 'number') idx.runCount = 0;
-    if (!idx.stats) idx.stats = { totalEntries: 0, activeEntries: 0, archivedEntries: 0, byCategory: {} };
-    return idx;
+    return parse();
   } catch (e) {
-    // 全新初始化
-    return {
-      version: 1,
-      updated: null,
-      stats: { totalEntries: 0, activeEntries: 0, archivedEntries: 0, byCategory: {} },
-      entries: {},
-      keywordIndex: {},
-      entityIndex: {},
-      timeline: {},
-      saga: { text: '', updated: null, inProgress: false, lastConversationDate: null },
-      runCount: 0
-    };
+    // 索引缺失/损坏 → 先读最新备份恢复，避免静默失忆（issue 06）
+    const restored = readLatestBackup(indexPath);
+    if (restored !== null) {
+      try {
+        const idx = normalizeIndex(JSON.parse(restored));
+        if (PREVIEW) {
+          // 彩排/--dry/--fixture：只读备份进内存，绝不写回磁盘（红线：彩排不污染线上）
+          console.log('[distill] [预览] memory-index.json 损坏，仅内存读取最新备份，不写回。');
+        } else {
+          // 生产：写回治愈（用 tmp→rename 而非 atomicWriteWithBackup，避免把坏档再备份进 .bak-1 覆盖好备份）
+          const tmp = indexPath + '.tmp';
+          fs.writeFileSync(tmp, JSON.stringify(idx, null, 2), 'utf8');
+          fs.renameSync(tmp, indexPath);
+          console.log('[distill] memory-index.json 损坏，已从最新备份恢复。');
+        }
+        return idx;
+      } catch (e2) { /* 备份也坏 → 落到全新初始化 */ }
+    }
+    return emptyIndex();
   }
 }
 
@@ -460,10 +479,8 @@ function saveIndex(index) {
     if (e.status === 'superseded') continue;
     index.stats.byCategory[e.category] = (index.stats.byCategory[e.category] || 0) + 1;
   }
-  // 原子写入
-  const tmp = INDEX_JSON + '.tmp';
-  fs.writeFileSync(tmp, JSON.stringify(index, null, 2), 'utf8');
-  fs.renameSync(tmp, INDEX_JSON);
+  // 写前滚动备份 + 原子写（issue 06）：旧档进 .bak-1，本次提交点，写坏可从上一份恢复
+  atomicWriteWithBackup(INDEX_JSON, JSON.stringify(index, null, 2));
 }
 
 function nextEntryId(index) {
@@ -2414,4 +2431,4 @@ if (require.main === module) {
   main().catch(e => { console.error('[distill] 错误:', e.message); process.exit(1); });
 }
 // 供测试复用（纯函数，不执行 main）
-module.exports = { isPureAddressAssertion, generateMemoryNow, generateSaga, generateMarkdown, writeMarkdown, writeMemoryNow, distinctiveText, bigramSet, bigramJaccard, isNearDuplicate };
+module.exports = { isPureAddressAssertion, generateMemoryNow, generateSaga, generateMarkdown, writeMarkdown, writeMemoryNow, distinctiveText, bigramSet, bigramJaccard, isNearDuplicate, loadIndex };
