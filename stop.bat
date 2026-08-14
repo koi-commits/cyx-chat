@@ -45,6 +45,10 @@ if exist "proxy\filter.pid" (
     )
     del /f "proxy\filter.pid" >nul 2>&1
 )
+:: 兜底：按端口定位（pid 文件丢失/过期时仍能杀干净，2026-08-15）
+for /f "tokens=5" %%a in ('netstat -ano ^| findstr ":3002.*LISTENING"') do (
+    taskkill /f /pid %%a >nul 2>&1
+)
 echo        已关闭
 
 :: 5. LLBot（通过端口定位，精准杀）
