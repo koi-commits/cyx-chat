@@ -162,3 +162,108 @@ test('deduplicateAndMerge: 改动词守卫——LLM 不合并矛盾（那是取�
   const keeper = index.entries['e-001'];
   assert.ok(!(keeper.history || []).some(h => h.fact === 'lzt 不再爱吃辣'), '改动事实不得并入正身 history');
 });
+
+test('classifyHeuristic: 人名→people / 事件词→events / 偏好词→preferences / 其他→facts', () => {
+  const text = '- lzt 喜欢喝奶茶\n- 明天要考试\n- 我喜欢安静\n- 今天天气不错';
+  const out = d.classifyHeuristic(text);
+  const byFact = Object.fromEntries(out.map(e => [e.fact, e.category]));
+  assert.equal(byFact['lzt 喜欢喝奶茶'], 'people', '含人名 → people');
+  assert.equal(byFact['明天要考试'], 'events', '含事件词 → events');
+  assert.equal(byFact['我喜欢安静'], 'preferences', '含偏好词 → preferences');
+  assert.equal(byFact['今天天气不错'], 'facts', '均不命中 → facts');
+  // 实体：people 归到人名本身
+  const people = out.find(e => e.fact === 'lzt 喜欢喝奶茶');
+  assert.equal(people.entity, 'lzt', 'people 类实体应为人名');
+});
+
+test('shouldUpdateSaga: 关系关键词即时触发 / 首次 3 事件触发 / 静默不触发', () => {
+  // 🔴 关系关键词即时触发
+  const k = d.emptyIndex();
+  assert.equal(d.shouldUpdateSaga(k, [{ fact: '我们在一起了', keywords: [] }]), true, '关系关键词应即时触发');
+
+  // 🟢 首次生成：≥3 条事件
+  const e = d.emptyIndex();
+  addEntry(e, { id: 'e-001', fact: '第一次出游', category: 'events', keywords: [] });
+  addEntry(e, { id: 'e-002', fact: '一起吃饭', category: 'events', keywords: [] });
+  addEntry(e, { id: 'e-003', fact: '考试', category: 'events', keywords: [] });
+  assert.equal(d.shouldUpdateSaga(e, []), true, '≥3 条事件且 saga 未生成应触发');
+
+  // 静默：无关键词、saga 未生成、事件不足
+  const q = d.emptyIndex();
+  assert.equal(d.shouldUpdateSaga(q, [{ fact: '今天天气不错', keywords: [] }]), false, '普通事实不应触发');
+});
+
+test('archiveOldEntries: 超 90 天归档 + 里程碑 pin 豁免 + 近期保留', () => {
+  const index = d.emptyIndex();
+  const oldDate = todayCN(100);
+  const recentDate = todayCN(0);
+  addEntry(index, { id: 'e-001', fact: 'lzt 爱吃辣', date: oldDate, category: 'preferences', keywords: ['辣'] });
+  addEntry(index, { id: 'e-002', fact: '8月12日结婚', date: oldDate, category: 'events', keywords: ['结婚'] });
+  addEntry(index, { id: 'e-003', fact: 'lzt 爱喝奶茶', date: recentDate, category: 'preferences', keywords: ['奶茶'] });
+
+  d.archiveOldEntries(index);
+
+  assert.equal(index.entries['e-001'].status, 'archived', '超 90 天普通事实应归档');
+  assert.equal(index.entries['e-002'].status, 'active', '里程碑 pin 永不归档');
+  assert.equal(index.entries['e-003'].status, 'active', '近期事实保留');
+});
+
+test('shouldConsolidate: runCount 每 10 次触发', () => {
+  const index = d.emptyIndex();
+  index.runCount = 10;
+  assert.equal(d.shouldConsolidate(index), true, '第 10 次应触发合并');
+  index.runCount = 11;
+  assert.equal(d.shouldConsolidate(index), false, '第 11 次不触发');
+  index.runCount = 0;
+  assert.equal(d.shouldConsolidate(index), false, 'runCount=0 不触发');
+});
+
+test('mergeExistingDuplicates: 同实体相似条目归入 keeper', () => {
+  const index = d.emptyIndex();
+  addEntry(index, { id: 'e-001', fact: 'lzt 无辣不欢特别爱吃辣', entity: 'lzt', keywords: ['辣'] });
+  addEntry(index, { id: 'e-002', fact: 'lzt 爱吃辣', entity: 'lzt', keywords: ['辣'] });
+
+  const merged = d.mergeExistingDuplicates(index);
+
+  assert.equal(merged, 1, '应合并 1 条');
+  assert.equal(index.entries['e-002'].status, 'merged', '候选条目应标 merged');
+  assert.equal(index.entries['e-002'].consolidatedInto, 'e-001', '候选应指向 keeper');
+  assert.equal(index.entries['e-001'].status, 'active', 'keeper 保持 active');
+});
+
+test('generateMarkdown: 四分类结构 + 归档计数 + 事实渲染', () => {
+  const index = d.emptyIndex();
+  addEntry(index, { id: 'e-001', fact: 'lzt 爱吃辣', entity: 'lzt', category: 'preferences', keywords: ['辣'] });
+  index.stats = { activeEntries: 1, archivedEntries: 3, byCategory: { preferences: 1 } };
+
+  const md = d.generateMarkdown(index);
+
+  assert.ok(md.includes('# cyx 记忆索引'), '标题');
+  assert.ok(md.includes('## 关键词速查'), '关键词速查');
+  assert.ok(md.includes('## 👤 人物'), '人物分区');
+  assert.ok(md.includes('## 💭 偏好'), '偏好分区');
+  assert.ok(md.includes('lzt 爱吃辣'), '事实内容渲染');
+  assert.ok(md.includes('## 归档'), '归档分区');
+  assert.ok(md.includes('活跃: 1条'), '活跃计数');
+});
+
+test('saveIndex/loadIndex 往返: 冷数据迁出 + 计数一致', () => {
+  const dir = tmpDir();
+  const idxPath = path.join(dir, 'index.json');
+  const archPath = path.join(dir, 'archive.json');
+  try {
+    const index = d.emptyIndex();
+    addEntry(index, { id: 'e-001', fact: 'lzt 爱吃辣', keywords: ['辣'] });
+    addEntry(index, { id: 'e-002', fact: '旧事实', status: 'archived', keywords: ['旧'] });
+
+    d.saveIndex(index, idxPath, archPath);
+
+    const loaded = d.loadIndex(idxPath);
+    assert.deepEqual(Object.keys(loaded.entries), ['e-001'], '归档条目应迁出主索引');
+    assert.equal(loaded.stats.activeEntries, 1, 'activeEntries=1');
+    assert.equal(loaded.stats.archivedEntries, 1, 'archivedEntries=1');
+    assert.equal(loaded.stats.totalEntries, 2, 'totalEntries=2');
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
