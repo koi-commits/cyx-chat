@@ -17,8 +17,11 @@ if exist "memory\sticker-collector.pid" (
 )
 echo        已关闭
 
-:: 2. 对话监听 watch.js
+:: 2. 对话监听 watch.js（先优雅 flush pendingLzt 再杀，避免 taskkill /f 硬杀丢收尾）
 echo [2/6] 关闭对话监听 watch.js...
+if exist "logs\shutdown.flag" del /f "logs\shutdown.flag" >nul 2>&1
+echo shutdown > "logs\shutdown.flag"
+timeout /t 7 /nobreak >nul
 if exist "memory\watch.pid" (
     for /f "tokens=*" %%a in ('type "memory\watch.pid"') do (
         taskkill /f /pid %%a >nul 2>&1

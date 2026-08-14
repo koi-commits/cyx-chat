@@ -268,7 +268,9 @@ function appendToLog(pair) {
   }
 
   const now = new Date();
-  const dateStr = now.toISOString().slice(0, 10);
+  // 日期头用上海时区（与 distill.js 的 todayCN 对齐）——旧 toISOString().slice(0,10) 取 UTC 日期，
+  // 凌晨 0-8 点（中国时间）的聊天会被落进前一天的日期头（M2-3）。
+  const dateStr = now.toLocaleDateString('en-CA', { timeZone: 'Asia/Shanghai' });
 
   function tsNow() {
     return `${now.getFullYear()}-${String(now.getMonth()+1).padStart(2,'0')}-${String(now.getDate()).padStart(2,'0')} ${String(now.getHours()).padStart(2,'0')}:${String(now.getMinutes()).padStart(2,'0')}`;
@@ -335,8 +337,23 @@ function flushPendingLzt(force) {
   saveCheckpoint();
 }
 
+// === 优雅关机（M2-2）：stop.bat 写 shutdown.flag → watch flush pendingLzt + 干净退出 ===
+// 背景：taskkill /f 绕过信号处理，SIGINT/SIGTERM 处理器不会触发。Windows 上对 node 发可捕获信号不可靠，
+// 改用标志文件——stop.bat 落标志后等 watch 自己 flush + exit，再 taskkill 兜底（此时 watch 已退出，taskkill 空操作）。
+const SHUTDOWN_FLAG = path.join(__dirname, '..', 'logs', 'shutdown.flag');
+
+function checkShutdownFlag() {
+  if (!fs.existsSync(SHUTDOWN_FLAG)) return;
+  console.log('[watch] 收到优雅关机信号（shutdown.flag），flush pendingLzt 后退出');
+  try { fs.unlinkSync(SHUTDOWN_FLAG); } catch (e) { /* ignore */ }
+  flushPendingLzt(true);
+  releaseLock();
+  process.exit(0);
+}
+
 // === 多文件扫描（checkpoint 驱动） ===
 function scan() {
+  checkShutdownFlag();
   const logFiles = findAllLogs();
   if (logFiles.length === 0) return;
 
@@ -763,6 +780,90 @@ function restartCCConnect() {
   }
 }
 
+// === health.log 统一写入 + 轮转（M2-1：appendFileSync 无轮转会无限增长，超 1MB 滚动到 .bak） ===
+const HEALTH_LOG_MAX_BYTES = 1024 * 1024;
+function writeHealthLog(line) {
+  try {
+    const dir = path.dirname(HEALTH_LOG);
+    if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
+    if (fs.existsSync(HEALTH_LOG) && fs.statSync(HEALTH_LOG).size >= HEALTH_LOG_MAX_BYTES) {
+      const bak = HEALTH_LOG + '.bak';
+      try { fs.unlinkSync(bak); } catch (e) { /* ignore */ }
+      fs.renameSync(HEALTH_LOG, bak);
+    }
+    fs.appendFileSync(HEALTH_LOG, line);
+  } catch (e) { /* ignore */ }
+}
+
+// === filter 自动重启（M2-1 / 评价书 P1#6：watch.js 能探测 filter 死，补上拉起这步） ===
+let lastFilterRestartAttempt = 0;
+const FILTER_RESTART_COOLDOWN = 30 * 1000;
+
+// 按端口找 LISTENING 的 PID 并强杀（filter/LLBot 共用；端口是可靠定位器，PID 判活统一）
+function killByPort(port) {
+  try {
+    const result = execSync(`netstat -ano | findstr ":${port}.*LISTENING"`, { timeout: 5000, encoding: 'utf8' });
+    const lines = result.trim().split('\n').filter(Boolean);
+    for (const ln of lines) {
+      const pidMatch = ln.match(/\s+(\d+)\s*$/);
+      if (pidMatch) {
+        execSync(`taskkill /f /pid ${pidMatch[1]}`, { timeout: 5000, stdio: 'ignore' });
+        console.log(`[watch] 已杀 :${port} 进程 (PID ${pidMatch[1]})`);
+      }
+    }
+  } catch (e) { /* 端口已释放或 netstat 未命中 */ }
+}
+
+// 杀 cc-connect + 其 cyx 专用 claude 子进程（filter 重启后 cc-connect 不会自动重连，必须重建桥）
+function killCCConnectTree() {
+  try {
+    // 只杀 cyx 专用 claude（cc-connect 子进程），不杀用户自己的交互会话（同 start.bat/stop.bat）
+    const psCmd = "Get-CimInstance Win32_Process | Where-Object { $_.Name -eq 'claude.exe' -and $_.CommandLine -like '*cc-connect-system.md*' } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }";
+    spawn('powershell', ['-NoProfile', '-Command', psCmd], { stdio: 'ignore' });
+  } catch (e) { /* ignore */ }
+  try { execSync('taskkill /f /im cc-connect.exe', { timeout: 5000, stdio: 'ignore' }); } catch (e) { /* ignore */ }
+}
+
+// 重启 filter.js：杀旧 filter + 杀 cc-connect 树 → 拉起 filter → filter 就绪后拉起 cc-connect。
+// 为什么连带 cc-connect：filter 是 cc-connect 的上游服务端，filter 死后 cc-connect（client）不会自动重连，
+// 必须重建整个桥（与手工重启 filter 时同理）。
+function restartFilter() {
+  if (Date.now() - lastFilterRestartAttempt < FILTER_RESTART_COOLDOWN) return false;
+  lastFilterRestartAttempt = Date.now();
+
+  const now = new Date().toLocaleString('zh-CN', { timeZone: 'Asia/Shanghai' });
+  console.log('[watch] 🔧 === 检测到 filter.js 掉线，自动重启（含 cc-connect 桥重建） ===');
+
+  // 1. 杀旧 filter（:3002） + 2. 杀 cc-connect 树
+  killByPort(3002);
+  killCCConnectTree();
+
+  // 3. 拉起新 filter（复刻 start.bat：node proxy/filter.js，cwd=项目根）
+  try {
+    const child = spawn('D:/nodejs/node.exe', ['D:/Claude code/cyx-chat/proxy/filter.js'], {
+      detached: true, stdio: 'ignore', cwd: 'D:/Claude code/cyx-chat'
+    });
+    child.unref();
+  } catch (e) {
+    console.error('[watch] ❌ 拉起 filter.js 失败:', e.message);
+  }
+
+  // 4. 等 filter 就绪（:3002 监听）后再拉起 cc-connect，避免 cc-connect 连不上未就绪的 filter
+  setTimeout(() => {
+    checkPort(3002).then(alive => {
+      if (alive) {
+        console.log('[watch] ✅ filter.js 已监听 :3002，拉起 cc-connect...');
+        restartCCConnect();
+      } else {
+        console.log('[watch] ⚠️ filter.js 未监听 :3002（启动可能失败），下一轮健康检查再试');
+      }
+    });
+  }, 3000);
+
+  writeHealthLog(`[${now}] 🔴 filter.js 掉线 → 自动重启（含 cc-connect 桥重建）\n`);
+  return true;
+}
+
 // === 卡死检测 ===
 const CC_SESSIONS_DIR = 'C:/Users/ko\'i/.cc-connect/sessions';
 
@@ -1020,20 +1121,7 @@ async function restartLLBot() {
   const now = new Date().toLocaleString('zh-CN', { timeZone: 'Asia/Shanghai' });
   console.log('[watch] 🔧 === 开始重启 LLBot (sign 过期) ===');
 
-  try {
-    const result = execSync('netstat -ano | findstr ":3001.*LISTENING"', {
-      timeout: 5000, encoding: 'utf8'
-    });
-    const lines = result.trim().split('\n');
-    for (const ln of lines) {
-      const pidMatch = ln.match(/\s+(\d+)\s*$/);
-      if (pidMatch) {
-        const pid = pidMatch[1];
-        execSync(`taskkill /f /pid ${pid}`, { timeout: 5000, stdio: 'ignore' });
-        console.log(`[watch] 已杀 LLBot 进程 (PID ${pid})`);
-      }
-    }
-  } catch (e) { /* 端口已释放 */ }
+  killByPort(3001);
 
   await new Promise(r => setTimeout(r, 3000));
 
@@ -1047,12 +1135,8 @@ async function restartLLBot() {
 
   const loginOk = await autoLoginLLBot(20, 3000);
 
-  try {
-    const dir = path.dirname(HEALTH_LOG);
-    if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
-    const status = loginOk ? '自动登录成功' : '自动登录超时需手动';
-    fs.appendFileSync(HEALTH_LOG, `[${now}] 🔴 Sign过期自动重启 → ${status}\n`);
-  } catch {}
+  const status = loginOk ? '自动登录成功' : '自动登录超时需手动';
+  writeHealthLog(`[${now}] 🔴 Sign过期自动重启 → ${status}\n`);
 
   console.log(`[watch] 🔧 === LLBot 重启完成 (登录: ${loginOk ? '✅ 自动' : '⚠️ 需手动'}) ===`);
 }
@@ -1075,8 +1159,13 @@ async function healthCheck() {
     autoLoginLLBot(20, 3000);
   }
 
-  if (!ccconnect) restartCCConnect();
-  else checkStuckSession();
+  if (!filter) {
+    restartFilter();
+  } else if (!ccconnect) {
+    restartCCConnect();
+  } else {
+    checkStuckSession();
+  }
 
   const ok = onebot && filter && ccconnect && claudeCode;
 
@@ -1086,21 +1175,13 @@ async function healthCheck() {
     const detail = ok ? '全部正常' : `OneBot:${onebot ? '✅' : '❌'} Filter:${filter ? '✅' : '❌'} CC:${ccconnect ? '✅' : '❌'} Claude:${claudeCode ? '✅' : '❌'}`;
     const line = `[${now}] ${ok ? '✅' : '❌'} ${detail}\n`;
     console.log(`[watch] 健康状态变化: ${detail}`);
-    try {
-      const dir = path.dirname(HEALTH_LOG);
-      if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
-      fs.appendFileSync(HEALTH_LOG, line);
-    } catch (e) { /* ignore */ }
+    writeHealthLog(line);
   }
 
   if (healthCheckCount % 10 === 0) {
     const now = new Date().toLocaleString('zh-CN', { timeZone: 'Asia/Shanghai' });
     const line = `[${now}] 心跳 #${healthCheckCount} — ${ok ? '正常' : '异常'}\n`;
-    try {
-      const dir = path.dirname(HEALTH_LOG);
-      if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
-      fs.appendFileSync(HEALTH_LOG, line);
-    } catch (e) { /* ignore */ }
+    writeHealthLog(line);
   }
 }
 
