@@ -28,7 +28,7 @@ npm install
 |---|----------|------|
 | 1. user_id 守卫 | `user_id === 0` → 直接丢弃；**例外**：`pendingInject` 活跃时改写 `user_id → 主人QQ(2677900455)` 继续送达。**⚠️ cyx 对注入的回复常拆成两条出站**：第一条 💭 开头的分析段（思考泄露）→ 不 resolve、不改写、直接 ack 丢弃（保持 pendingInject 等待关怀段）；第二条关怀段 → 提取文本（`cleanCareText` 剥英文分析前缀 + 状态栏）→ 改写送达 | 防止 cyx 回复系统消息（送达确认）导致 LLOneBot 报错；physio 主动关怀回复例外（切片 10）；2026-08-08 修复"分析段被当回复 resolve"bug |
 | 2. 过滤 | `DROP_PREFIXES` + `BAD_CONTENT` | 丢弃 💭🔧🧾⚠️---📬⏰ 开头或含日志/PowerShell/路径的消息；**💭 思考链丢弃**（issue 03 回滚，2026-08-15） |
-| 3. 清洗 | sanitize.js（`sanitizeOutboundMessage()`） | 删除全角括号（动作描写）、状态栏、工具调用 JSON。`FOOTER_RE` 匹配 `\n*model · out N · in M cw C cr R · ctx P%`（新 statusline 格式，结尾 %，**两行含 cwd 路径**）及旧 `**hash·out N·in M**`——2026-08-08 由旧 `\n\n\*[^*]+\*$` 放宽为 `[\s\S]*` 剥到串尾；`TOOL_JSON_RE` 剥 `{"command":...}` 工具调用 JSON（issue 03 硬规则）。**array 出站**：逐 text 段剥 + 空段移除；净化逻辑抽到 sanitize.js 可独立测试，内部 try/catch 绝不 throw（fail-open 不丢消息） |
+| 3. 清洗 | sanitize.js（`sanitizeOutboundMessage()`） | 删除全角括号（动作描写）、状态栏、工具调用 JSON。`FOOTER_RE` 匹配 `\n*model · out N · in M cw C cr R · ctx P%`（新 statusline 格式，结尾 %，**两行含 cwd 路径**）及旧 `**hash·out N·in M**`——2026-08-08 由旧 `\n\n\*[^*]+\*$` 放宽为 `[\s\S]*` 剥到串尾；`TOOL_JSON_RE` 剥 `{"command":...}` 工具调用 JSON（issue 03 硬规则）。**array 出站**：逐 text 段剥 + 空段移除；净化逻辑抽到 sanitize.js 可独立测试；字符串处理异常向上抛，由 processOutbound 外层 fail-closed 丢弃（P0 #3，宁可丢也不裸奔）；非字符串原样透传 |
 | 4. Unicode 安全网 | `convertUnicodeEmoji()` | Unicode emoji → `[CQ:face,id=N]`（38 条映射），容忍模型忽略 CQ 码规则 |
 | 5. 贴纸别名 | `STICKER_ALIAS_RE` | `[贴纸:猫恋-晚安]` → 从 `STICKER_ALIAS_MAP` 查 file:/// 路径，从文本中移除标记 |
 | 6. 贴纸 NL 匹配 | `matchStickerNL()` | 自然语言匹配——贴纸名完整/子串 + 核心情绪词映射，分数优先+平局随机，不命中才触发 |

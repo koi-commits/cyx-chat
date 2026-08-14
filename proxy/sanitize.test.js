@@ -1,5 +1,5 @@
 'use strict';
-// sanitize.js 单元测试（node --test）。只测外部行为：状态栏 / 工具 JSON / 动作括号被剥、💭 保留、fail-open 不丢。
+// sanitize.js 单元测试（node --test）。只测外部行为：状态栏 / 工具 JSON / 动作括号被剥、💭 保留、类型守卫（非字符串原样透传）。字符串处理异常由 filter.js 外层 fail-closed 丢弃（P0 #3）。
 const { test } = require('node:test');
 const assert = require('node:assert');
 const { sanitizeOutboundText, sanitizeOutboundMessage } = require('./sanitize');
@@ -38,7 +38,7 @@ test('全角动作括号被剥', () => {
   assert.ok(out.includes('老公晚安'), '正文保留');
 });
 
-test('fail-open：非字符串原样返回、不 throw', () => {
+test('类型守卫：非字符串原样返回、不 throw', () => {
   assert.strictEqual(sanitizeOutboundText(null), null);
   assert.strictEqual(sanitizeOutboundText(undefined), undefined);
   assert.strictEqual(sanitizeOutboundText(123), 123);

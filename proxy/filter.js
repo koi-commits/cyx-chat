@@ -1556,8 +1556,8 @@ function processOutbound(raw, cc) {
         return null;
       }
       // 清洗状态栏/动作括号/工具 JSON：抽到 sanitize.js（可独立测试）。硬规则——状态栏 + 工具 JSON
-      // 异常路径也剥（TOOL_JSON_RE 加入净化链）；💭 思考链放行；fail-open（sanitize 内部 try/catch 原样
-      // 返回，绝不 throw）。sanitizeOutboundMessage 处理 string 与 array（逐 text 段剥 + 空段移除）。
+      // 异常路径也剥（TOOL_JSON_RE 加入净化链）；💭 思考链放行；sanitize 字符串处理异常向上抛，
+      // 由本函数外层 catch fail-closed 丢弃（P0 #3：宁可丢也不裸奔）。处理 string 与 array（逐 text 段剥 + 空段移除）。
       msg.params.message = sanitizeOutboundMessage(text);
 
       // Unicode emoji → CQ face 安全网（模型经常忽略 CQ 码规则，输出 Unicode emoji）
