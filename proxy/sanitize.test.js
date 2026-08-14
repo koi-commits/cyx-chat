@@ -38,6 +38,26 @@ test('全角动作括号被剥', () => {
   assert.ok(out.includes('老公晚安'), '正文保留');
 });
 
+test('亲密模式 preserveBrackets：保留（），状态栏/工具 JSON 仍剥', () => {
+  const out = sanitizeOutboundText('（轻轻抱住）老公\n{"command":"ls"}\n*deepseek · out 1 · in 0*\nD:/Claude code/cyx-chat*', { preserveBrackets: true });
+  assert.ok(out.includes('（轻轻抱住）'), '亲密模式括号该保留');
+  assert.ok(out.includes('老公'), '正文保留');
+  assert.ok(!out.includes('command'), '工具 JSON 仍剥');
+  assert.ok(!out.includes('out 1'), '状态栏仍剥');
+  assert.ok(!out.includes('D:/Claude code'), 'cwd 仍剥');
+});
+
+test('亲密模式 preserveBrackets：array 出站逐段保留（）、空段仍移除', () => {
+  const arr = [
+    { type: 'text', data: { text: '（喘）老公' } },
+    { type: 'text', data: { text: '\n*deepseek · out 1 · in 0*' } },
+  ];
+  const out = sanitizeOutboundMessage(arr, { preserveBrackets: true });
+  const texts = out.filter((s) => s.type === 'text').map((s) => s.data.text);
+  assert.ok(texts.some((t) => t.includes('（喘）')), '亲密模式 array 逐段括号保留');
+  assert.ok(!texts.some((t) => t.includes('out 1')), 'array 状态栏仍剥');
+});
+
 test('类型守卫：非字符串原样返回、不 throw', () => {
   assert.strictEqual(sanitizeOutboundText(null), null);
   assert.strictEqual(sanitizeOutboundText(undefined), undefined);

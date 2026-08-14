@@ -214,6 +214,22 @@ let lastActivityAt = 0;
 function noteActivity() { lastActivityAt = Date.now(); }
 function isConversationActive() { return Date.now() - lastActivityAt < ACTIVE_WINDOW_MS; }
 
+// === 亲密场景「（）」动作放行（2026-08-15）===
+// 根因：cyx 出站「（）」动作描写被 sanitize 的 BRACKET_RE 全剥，lzt 只收到她的「说话」，
+// 亲密场景变成 lzt 单向描述动作（"一直是我在描述动作，好累"）。方案：关键词检测 → 命中进「亲密模式」→ 出站保留「（）」。
+// 只放开动作括号这一条；状态栏（FOOTER_RE）/ 工具 JSON（TOOL_JSON_RE）仍照剥（机器噪音绝不放行）。
+// 词表：明确性爱词（误报低），不含 抱/亲/摸/舒服/老公/老婆 等日常高频词，也不含单字「操」（会误命中 操作/操场/体操）。
+// 单字 舔/逼 有歧义（舔狗/逼我），但两人聊天里几乎只在亲密场景出现——误触发只是普通聊天短暂冒「（）」，软失败。
+const INTIMATE_KEYWORDS = ['做爱', '舔', '逼', '鸡巴', '阴唇', '阴道', '龟头', '阴茎', '高潮', '呻吟', '淫叫', '淫', '骚', '裸', '内射', '精液', '抽插', '性交', '口交', '发情', '自慰'];
+const INTIMATE_COOLDOWN_MS = Number(process.env.FILTER_INTIMATE_COOLDOWN_MS) || 5 * 60_000; // 亲密模式冷却（可调，默认 5min）
+let lastIntimateAt = 0;
+function noteIntimate() { lastIntimateAt = Date.now(); }
+function isIntimateMode() { return Date.now() - lastIntimateAt < INTIMATE_COOLDOWN_MS; }
+function detectIntimate(text) {
+  if (typeof text !== 'string' || !text) return false;
+  return INTIMATE_KEYWORDS.some((k) => text.includes(k));
+}
+
 // === M4.3 可观测性：结构化指标（纯内存计数，零 IO，不阻塞消息路径）===
 // 出站三态（4.3.2 audit）：attempt = ll.send 发出 / delivered = 收到 LLBot 回执 message_id>0 / error = 报错或断线缓存
 const metrics = {
@@ -1558,7 +1574,8 @@ function processOutbound(raw, cc) {
       // 清洗状态栏/动作括号/工具 JSON：抽到 sanitize.js（可独立测试）。硬规则——状态栏 + 工具 JSON
       // 异常路径也剥（TOOL_JSON_RE 加入净化链）；💭 思考链放行；sanitize 字符串处理异常向上抛，
       // 由本函数外层 catch fail-closed 丢弃（P0 #3：宁可丢也不裸奔）。处理 string 与 array（逐 text 段剥 + 空段移除）。
-      msg.params.message = sanitizeOutboundMessage(text);
+      // 亲密模式（isIntimateMode）下 preserveBrackets=true → 保留「（）」动作，状态栏/工具 JSON 仍剥。
+      msg.params.message = sanitizeOutboundMessage(text, { preserveBrackets: isIntimateMode() });
 
       // Unicode emoji → CQ face 安全网（模型经常忽略 CQ 码规则，输出 Unicode emoji）
       if (typeof msg.params.message === 'string' && msg.params.message.length > 0) {
@@ -1914,6 +1931,10 @@ function connectUpstream() {
         return;
       }
       const userId = String(msg.sender?.user_id || msg.user_id || '0');
+
+      // 亲密场景检测：lzt 入站命中亲密词（raw_message 含「（）」动作原文）→ 刷新亲密模式时间戳，
+      // 使本条入站对应的 cyx 出站保留「（）」动作（感受+动作+话 约定恢复）。
+      if (detectIntimate(msg.raw_message)) noteIntimate();
 
       enqueueInbound(userId, async () => {
         // 1. 同步识别媒体（阻塞管道，每条消息最多等 15s）

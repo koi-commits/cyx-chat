@@ -243,13 +243,12 @@ async function main() {
   check('回归: array 出站送达 ko\'i', !!arrMsg, JSON.stringify(outbound));
   check('回归: array 状态栏被剥（不 throw → 不裸奔）', !!arrMsg && !textOf(arrMsg).includes('deepseek-v4-flash') && !textOf(arrMsg).includes('ctx 55') && !textOf(arrMsg).includes('cyx-chat*'), JSON.stringify(outbound));
 
-  // —— 7. 思考链（💭）保留：不再被丢（issue 03 fail-open）——
+  // —— 7. 思考链（💭）丢弃：不泄露到 QQ（issue 03 回滚，2026-08-15）——
   const before7 = outbound.length;
   cc.send(JSON.stringify({ action: 'send_private_msg', params: { user_id: Number(KOI_QQ), message: '💭 我在想他是不是又熬夜了' } }));
   await sleep(400);
   const think = outbound.slice(before7).map(JSON.parse).find((m) => toKoi(JSON.stringify(m)) && textOf(m).includes('我在想'));
-  check('思考链: 💭 消息未丢（送达 ko\'i）', !!think, JSON.stringify(outbound.slice(before7)));
-  check('思考链: 💭 内容保留', !!think && textOf(think).includes('💭'), textOf(think));
+  check('思考链: 💭 消息被丢（未送达 ko\'i）', !think, JSON.stringify(outbound.slice(before7)));
 
   // —— 8. 工具调用 JSON 被剥（issue 03 硬规则，异常也保证剥）——
   const before8 = outbound.length;
