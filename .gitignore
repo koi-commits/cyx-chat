@@ -9,3 +9,10 @@ pids/
 Thumbs.db
 proxy/config.json
 proxy/secrets.json
+
+# 运行时产物（备份/日志/临时照片/python 缓存/备份目录——留在磁盘，不进 git）
+*.bak*
+*.log
+proxy/tmp-photo/
+__pycache__/
+.bat-backup-*/
