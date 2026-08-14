@@ -6,6 +6,7 @@ const crypto = require('crypto');
 const net = require('net');
 const http = require('http');
 const { spawn, execSync } = require('child_process');
+const { isDistillRunning: isDistillRunningByPid } = require('./distill-liveness');
 
 // === 单实例锁 ===
 const PID_FILE = path.join(__dirname, 'watch.pid');
@@ -28,7 +29,9 @@ function acquireLock() {
 function isAlive(pid) {
   try {
     const result = execSync(`tasklist /fi "PID eq ${pid}" /fo csv /nh`, { timeout: 3000, encoding: 'utf8' });
-    return result.includes('node.exe') || result.includes(String(pid));
+    // 只看 image name 是否 node.exe——`|| result.includes(String(pid))` 会在 PID 被复用（如 node 崩溃后 PID 给了别的进程）
+    // 时误判「还活着」，违背「distill 没在跑时返回 false」。tasklist 命中时首列即 "node.exe"，无需再比对 PID 数字。
+    return result.includes('node.exe');
   } catch { return false; }
 }
 
@@ -239,9 +242,14 @@ function parseLine(line) {
   }
 
   // cyx 的回复
-  if (!checkpoint.pendingLzt) return null;
   const outText = extractOutboundText(line);
   if (!outText) return null;
+  if (!checkpoint.pendingLzt) {
+    // 孤儿出站——lzt 消息走了 filter 直通/卡死回投(/replay)等路径，LLBot 日志里没有对应入站。
+    // 若按旧逻辑直接丢弃，cyx 的回复凭空消失（记忆断档）。单独记一条 cyx，不编造 lzt 时间。
+    // 2026-08-10 修复：/replay 数字 user_id 修复后 cyx 回复进了 s2 并送达 lzt，但 watch 丢了这个孤儿出站。
+    return { lzt: null, lztTime: null, cyx: outText, cyxTime: logTime };
+  }
 
   const pair = { lzt: checkpoint.pendingLzt.text, lztTime: checkpoint.pendingLzt.time, cyx: outText, cyxTime: logTime };
   checkpoint.pendingLzt = null;
@@ -279,9 +287,12 @@ function appendToLog(pair) {
     newContent += `\n\n${todayHeader}\n\n`;
   }
 
-  const lztTs = pair.lztTime || tsNow();
-  let entry = `[${lztTs}] **lzt**: ${pair.lzt}\n`;
-  // 无回复的最后一句：只写 lzt 单条，不写 cyx
+  let entry = '';
+  // 孤儿出站（lzt: null）：只有 cyx 单条，不编造 lzt 消息
+  if (pair.lzt) {
+    const lztTs = pair.lztTime || tsNow();
+    entry += `[${lztTs}] **lzt**: ${pair.lzt}\n`;
+  }
   if (pair.cyx) {
     const cyxTs = pair.cyxTime || tsNow();
     entry += `[${cyxTs}] **cyx**: ${pair.cyx}\n`;
@@ -295,8 +306,9 @@ function appendToLog(pair) {
 
   checkpoint.unDistilled++;
   const timeStr = now.toLocaleString('zh-CN', { timeZone: 'Asia/Shanghai' });
-  const cyxPreview = pair.cyx ? ` → cyx("${pair.cyx.slice(0, 20)}...")` : '（无回复，单独落库）';
-  console.log(`[watch] ${timeStr} — #${checkpoint.unDistilled} 已追加: lzt("${pair.lzt.slice(0, 20)}...")${cyxPreview}`);
+  const lztPreview = pair.lzt ? `lzt("${pair.lzt.slice(0, 20)}...")` : '(孤儿出站)';
+  const cyxPreview = pair.cyx ? ` → cyx("${pair.cyx.slice(0, 20)}...")` : '';
+  console.log(`[watch] ${timeStr} — #${checkpoint.unDistilled} 已追加: ${lztPreview}${cyxPreview}`);
 
   return true;
 }
@@ -584,16 +596,9 @@ function spawnCard(archivePath, title) {
   }
 }
 
-// 检查 distill 进程是否还在运行
+// 检查 distill 进程是否还在运行（issue 04：PID 文件判活，不再靠「系统里有没有 node 进程」）
 function isDistillRunning() {
-  try {
-    const result = execSync('tasklist /fi "IMAGENAME eq node.exe" /fo csv /nh', {
-      timeout: 3000, encoding: 'utf8'
-    });
-    // 简单检测：有 node.exe 在跑就行（不精确，但够用）
-    // 更精确的做法是读 PID 文件，但 spawn 的 child 我们没存 PID
-    return result.includes('node.exe');
-  } catch { return false; }
+  return isDistillRunningByPid(isAlive);
 }
 
 // === 启动时检查 — 条件④ ===
@@ -760,6 +765,27 @@ function restartCCConnect() {
 
 // === 卡死检测 ===
 const CC_SESSIONS_DIR = 'C:/Users/ko\'i/.cc-connect/sessions';
+
+// 卡死恢复回投：把未回复的 lzt 消息 POST 到 filter.js :3003/replay，作为真实入站重投给新会话。
+// 背景：filter 的 recentInbound 在首次回放后已 splice 清空，恢复后新会话连上时 totalPending=0 → 不回放 → 消息丢。
+// 2026-08-10 新增：恢复后显式把最后那条未回复消息回投，cyx 在新会话里收到真实 lzt 消息并回复。
+function replayStuckMessage(content) {
+  if (!content || typeof content !== 'string') return;
+  const clean = content.replace(/^\[\d{4}-\d{2}-\d{2}[^\]]*\]\s*/, '').trim(); // 剥掉 cc-connect 加的时间戳前缀
+  if (!clean) return;
+  try {
+    fetch('http://127.0.0.1:3003/replay', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ text: clean, userId: LZT_QQ }),
+    })
+      .then(r => r.json())
+      .then(j => console.log(`[watch] 卡死恢复回投 /replay → ${j.status}${j.reason ? ' (' + j.reason + ')' : ''}`))
+      .catch(e => console.log(`[watch] /replay 调用失败: ${e.message}`));
+  } catch (e) {
+    console.log(`[watch] /replay 调用异常: ${e.message}`);
+  }
+}
 const STUCK_TIMEOUT_MS = 3 * 60 * 1000;
 const STUCK_RESTART_COOLDOWN = 5 * 60 * 1000;
 let lastStuckRestart = 0;
@@ -827,7 +853,8 @@ function checkStuckSession() {
       fs.appendFileSync(HEALTH_LOG, `[${now}] 🔬 Session快照: ${JSON.stringify(snapshot)}\n`);
     } catch {}
 
-    try { execSync('taskkill /f /im claude.exe', { timeout: 5000, stdio: 'ignore' }); } catch {}
+    // 只杀 cc-connect 拉起的 cyx claude（子进程），不杀用户自己的交互会话（2026-08-10 精准清理）
+    try { execSync(`powershell -NoProfile -Command "Get-CimInstance Win32_Process | Where-Object { $_.Name -eq 'claude.exe' -and $_.CommandLine -like '*cc-connect-system.md*' } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }"`, { timeout: 10000, stdio: 'ignore' }); } catch {}
     try { execSync('taskkill /f /im cc-connect.exe', { timeout: 5000, stdio: 'ignore' }); } catch {}
 
     const lockFile = 'C:/Users/ko\'i/.cc-connect/.config.toml.lock';
@@ -840,6 +867,9 @@ function checkStuckSession() {
     } catch {}
 
     setTimeout(() => restartCCConnect(), 2000);
+    // 卡死恢复后把未回复的 lzt 消息回投给 cyx（等 cc-connect + 新 claude 就绪后由 filter.js 投递）
+    const stuckContent = last.content;
+    setTimeout(() => replayStuckMessage(stuckContent), 8000);
     return true;
   } catch (e) { return false; }
 }

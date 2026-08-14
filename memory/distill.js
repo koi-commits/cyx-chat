@@ -6,6 +6,7 @@
 //   node distill.js --bootstrap 从 supplements 回填全部已有事实到索引
 const fs = require('fs');
 const path = require('path');
+const { writePid, releasePid } = require('./distill-liveness');
 
 const MEMORY_DIR = "C:/Users/ko'i/.claude/projects/D--Claude-code/memory";
 const CONV_LOG = path.join(MEMORY_DIR, '时间线', 'cyx-conversation-log.md');
@@ -2407,6 +2408,8 @@ ${recentLines}
 
 // 模块守卫：仅 CLI 直接运行时执行 main()。require 本文件（如测试复用内部函数）不触发蒸馏/写文件/调 API。
 if (require.main === module) {
+  writePid();
+  process.on('exit', releasePid);
   main().catch(e => { console.error('[distill] 错误:', e.message); process.exit(1); });
 }
 // 供测试复用（纯函数，不执行 main）
