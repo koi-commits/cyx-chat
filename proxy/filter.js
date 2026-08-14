@@ -214,6 +214,23 @@ let lastActivityAt = 0;
 function noteActivity() { lastActivityAt = Date.now(); }
 function isConversationActive() { return Date.now() - lastActivityAt < ACTIVE_WINDOW_MS; }
 
+// === M4.3 可观测性：结构化指标（纯内存计数，零 IO，不阻塞消息路径）===
+// 出站三态（4.3.2 audit）：attempt = ll.send 发出 / delivered = 收到 LLBot 回执 message_id>0 / error = 报错或断线缓存
+const metrics = {
+  startMs: Date.now(),
+  drops: {
+    byRule: {},               // 出站前缀规则丢弃（key = 前缀字符）
+    userId0: 0,               // user_id:0 出站拦截（cyx 回复系统消息）
+    internalContent: 0,       // BAD_CONTENT 内部路径/命令拦截
+    mfaceUnresolvable: 0,     // 出站 mface 无法转本地贴纸丢弃
+  },
+  queue: { outboundDepthHighWater: 0, inboundDepthHighWater: 0 },
+  outbound: { attempts: 0, delivered: 0, errors: 0 },
+  inject: { realtime: 0, library: 0, suppressed: 0 },
+};
+function markDrop(rule) { metrics.drops.byRule[rule] = (metrics.drops.byRule[rule] || 0) + 1; }
+function markQueueDepth(kind, n) { if (n > metrics.queue[kind]) metrics.queue[kind] = n; }
+
 // pendingInject：一次进行中的 physio 注入往返（cyx 回复到达时改写目标送达主人；超时/结束后清空 → 迟到回复走原 drop）
 let pendingInject = null; // {active, targetUser, resolve, timer}
 
@@ -459,9 +476,15 @@ const VISION_LOCAL = CONFIG.visionLocal || {};
 
 // 本地视觉门卫调试日志（管道外 tail 用；filter 最小化窗口的 console 不可读）
 const VISION_DEBUG_LOG = path.join(__dirname, '..', 'logs', 'vision-debug.log');
+const VISION_DEBUG_MAX = 1 * 1024 * 1024; // M4.3.3：1MB 轮转，防止 vision-debug.log 无限增长
 function visionLog(line) {
   try {
     const ts = new Date().toLocaleTimeString('zh-CN', { hour12: false });
+    try {
+      if (fs.existsSync(VISION_DEBUG_LOG) && fs.statSync(VISION_DEBUG_LOG).size > VISION_DEBUG_MAX) {
+        try { fs.renameSync(VISION_DEBUG_LOG, VISION_DEBUG_LOG + '.bak'); } catch {}
+      }
+    } catch {}
     fs.appendFileSync(VISION_DEBUG_LOG, `[${ts}] ${line}\n`);
   } catch {}
 }
@@ -1257,6 +1280,7 @@ function cqToArray(text) {
       }
       if (!converted) {
         const summary = summaryMatch ? summaryMatch[1] : '';
+        metrics.drops.mfaceUnresolvable++;
         console.log(`[filter] outbound mface 无法转本地贴纸, 已丢弃 (pack_id=${packId || '?'}, emoji_id=${emojiId || '?'}, summary=${summary.slice(0, 20)})`);
       }
     }
@@ -1474,9 +1498,11 @@ function processOutbound(raw, cc) {
           // cleanCareText 再剥离关怀段前面的英文分析前缀（如 "Seventh test trigger.\n\n老公，快睡吧"）。
           msg.params.message = cleanCareText(replyText);
           console.log(`[filter] physio inject reply → ko'i(${targetUser}): ${String(msg.params.message).slice(0, 40)}`);
+          metrics.inject.realtime++;
           try { resolve({ status: 'delivered', via: 'realtime', text: msg.params.message }); } catch {}
           // 继续正常出站管道（贴纸/CQ 转换等，见下方）
         } else {
+          metrics.drops.userId0++;
           console.log('[filter] dropped: user_id=0 (reply to system message)');
           cc.send(JSON.stringify({
             status: 'ok', retcode: 0, data: { message_id: 0 }, echo: msg.echo
@@ -1486,7 +1512,9 @@ function processOutbound(raw, cc) {
       }
       const text = msg.params?.message || '';
       const textStr = typeof text === 'string' ? text : JSON.stringify(text);
-      if (DROP_PREFIXES.some(p => textStr.startsWith(p))) {
+      const dropPrefix = DROP_PREFIXES.find(p => textStr.startsWith(p));
+      if (dropPrefix) {
+        markDrop(dropPrefix);
         console.log(`[filter] dropped prefix: ${textStr.slice(0, 40)}...`);
         cc.send(JSON.stringify({
           status: 'ok', retcode: 0, data: { message_id: 0 }, echo: msg.echo
@@ -1494,6 +1522,7 @@ function processOutbound(raw, cc) {
         return null;
       }
       if (BAD_CONTENT.some(re => re.test(textStr))) {
+        metrics.drops.internalContent++;
         console.log(`[filter] dropped internal content: ${textStr.slice(0, 60)}...`);
         cc.send(JSON.stringify({
           status: 'ok', retcode: 0, data: { message_id: 0 }, echo: msg.echo
@@ -1641,10 +1670,33 @@ function cleanCareText(raw) {
 }
 
 // 直接给目标用户发送文本（走 ll → LLOneBot；ll 断线 → 缓存 outboundQueue 等重连回放）
+// M4.3.2 audit：返回真实送达回执——delivered = LLBot 回执 message_id>0 / attempt = 已发但回执超时 / error = 断线缓存
+let echoSeq = 0;
+const pendingEchoes = new Map(); // echo -> { resolve, timer }
+const ECHO_TIMEOUT_MS = 5000;     // 等 LLBot 回执的窗口（正常毫秒级返回）
+
 function deliverToUser(text, userId) {
-  const msg = JSON.stringify({ action: 'send_private_msg', params: { user_id: userId, message: text } });
-  if (ll && ll.readyState === WebSocket.OPEN) ll.send(msg);
-  else if (outboundQueue.length < MAX_QUEUE) outboundQueue.push(msg);
+  return new Promise((resolve) => {
+    const msgObj = { action: 'send_private_msg', params: { user_id: userId, message: text } };
+    if (ll && ll.readyState === WebSocket.OPEN) {
+      const echo = `f${++echoSeq}_${Date.now()}`;
+      msgObj.echo = echo;
+      pendingEchoes.set(echo, {
+        resolve,
+        timer: setTimeout(() => {
+          pendingEchoes.delete(echo);
+          resolve({ status: 'attempt', phase: 'attempt' });
+        }, ECHO_TIMEOUT_MS),
+      });
+      metrics.outbound.attempts++;
+      ll.send(JSON.stringify(msgObj));
+    } else {
+      if (outboundQueue.length < MAX_QUEUE) outboundQueue.push(JSON.stringify(msgObj));
+      markQueueDepth('outboundDepthHighWater', outboundQueue.length);
+      metrics.outbound.errors++;
+      resolve({ status: 'error', phase: 'error' });
+    }
+  });
 }
 
 // 注入 user_id:0 prompt 并等待 cyx 回复；超时 → failed:timeout（pending 已清，迟到回复走原 drop，无双送）
@@ -1667,8 +1719,8 @@ function injectAndWaitReply(scene, prompt, targetUser) {
 
 async function handleInject(body) {
   const { scene, prompt, targetUser = KOI_QQ, safety = false } = body;
-  if (pendingInject && pendingInject.active) return { status: 'suppressed', reason: 'busy', scene };
-  if (!safety && isConversationActive()) return { status: 'suppressed', reason: 'conversation_active', scene };
+  if (pendingInject && pendingInject.active) { metrics.inject.suppressed++; return { status: 'suppressed', reason: 'busy', scene }; }
+  if (!safety && isConversationActive()) { metrics.inject.suppressed++; return { status: 'suppressed', reason: 'conversation_active', scene }; }
   if (!ccAlive || !cc || cc.readyState !== WebSocket.OPEN) {
     console.log('[filter] inject: cyx 不可达（cc-connect 离线）');
     return { status: 'failed', reason: 'no_cyx', scene };
@@ -1677,13 +1729,14 @@ async function handleInject(body) {
   return injectAndWaitReply(scene, prompt, targetUser);
 }
 
-function handleSend(body) {
+async function handleSend(body) {
   const { text, safety = false } = body;
   if (!text) return { status: 'failed', reason: 'no_text' };
   if (!safety && isConversationActive()) return { status: 'suppressed', reason: 'conversation_active' };
-  deliverToUser(text, KOI_QQ);
-  console.log(`[filter] /send delivered${safety ? ' (safety)' : ''}: ${String(text).slice(0, 40)}`);
-  return { status: 'delivered' };
+  metrics.inject.library++;
+  const result = await deliverToUser(text, KOI_QQ);
+  console.log(`[filter] /send ${result.status}${safety ? ' (safety)' : ''}: ${String(text).slice(0, 40)}`);
+  return result; // {status:'delivered'|'attempt'|'error', phase, messageId?}
 }
 
 // === 卡死恢复回投（watch.js → POST /replay）：把 lzt 未收到回复的消息重新作为真实入站投给 cyx ===
@@ -1734,9 +1787,22 @@ const injectServer = http.createServer(async (req, res) => {
     if (req.method === 'POST' && url.pathname === '/inject') {
       res.end(JSON.stringify(await handleInject(await readJsonBody(req))));
     } else if (req.method === 'POST' && url.pathname === '/send') {
-      res.end(JSON.stringify(handleSend(await readJsonBody(req))));
+      res.end(JSON.stringify(await handleSend(await readJsonBody(req))));
     } else if (req.method === 'POST' && url.pathname === '/replay') {
       res.end(JSON.stringify(handleReplay(await readJsonBody(req))));
+    } else if (req.method === 'GET' && url.pathname === '/metrics') {
+      res.end(JSON.stringify({
+        uptimeMs: Date.now() - metrics.startMs,
+        drops: metrics.drops,
+        queue: {
+          outboundDepth: outboundQueue.length,
+          inboundDepth: inboundQueue.length,
+          outboundDepthHighWater: metrics.queue.outboundDepthHighWater,
+          inboundDepthHighWater: metrics.queue.inboundDepthHighWater,
+        },
+        outbound: metrics.outbound,
+        inject: metrics.inject,
+      }));
     } else if (req.method === 'GET' && url.pathname === '/inject/health') {
       res.end(JSON.stringify({
         ccAlive,
@@ -1746,6 +1812,13 @@ const injectServer = http.createServer(async (req, res) => {
         lastActivityAt,
         lastActivityAgeMs: Date.now() - lastActivityAt,
         activeWindowMs: ACTIVE_WINDOW_MS,
+        // M4.3：顺带带 metrics 摘要（outbound 三态 + inject 三通道 + 丢弃总量），供 core 健康轮询顺带观测
+        metrics: {
+          outbound: metrics.outbound,
+          inject: metrics.inject,
+          dropsTotal: Object.values(metrics.drops.byRule).reduce((a, b) => a + b, 0)
+            + metrics.drops.userId0 + metrics.drops.internalContent + metrics.drops.mfaceUnresolvable,
+        },
       }));
     } else {
       res.statusCode = 404;
@@ -1783,6 +1856,23 @@ function connectUpstream() {
         noteActivity(); // 切片 10：真实入站（ko'i 发来）→ 对话活跃
         const preview = (typeof msg.raw_message === 'string' ? msg.raw_message : JSON.stringify(msg.message || '')).slice(0, 60);
         console.log(`[filter] → cc-connect [${ts}] ${preview}`);
+      }
+    } catch {}
+
+    // M4.3.2 audit：LLBot 动作回执（send_private_msg 送达确认）→ 出站三态计数 + 解 pending echo
+    try {
+      const m = JSON.parse(raw);
+      if (m && m.status && typeof m.retcode === 'number' && m.data && typeof m.data.message_id === 'number') {
+        if (m.retcode === 0 && m.data.message_id > 0) metrics.outbound.delivered++;
+        else metrics.outbound.errors++;
+        if (m.echo && pendingEchoes.has(m.echo)) {
+          const p = pendingEchoes.get(m.echo);
+          pendingEchoes.delete(m.echo);
+          clearTimeout(p.timer);
+          p.resolve(m.retcode === 0 && m.data.message_id > 0
+            ? { status: 'delivered', phase: 'delivered', messageId: m.data.message_id }
+            : { status: 'error', phase: 'error', retcode: m.retcode });
+        }
       }
     } catch {}
 
@@ -1835,6 +1925,7 @@ function connectUpstream() {
       // cc-connect 不在线 → 缓存入站消息
       if (inboundQueue.length < MAX_QUEUE) {
         inboundQueue.push(raw);
+        markQueueDepth('inboundDepthHighWater', inboundQueue.length);
         if (inboundQueue.length === 1) {
           console.log('[filter] cc-connect down, buffering inbound messages...');
         }
@@ -1926,10 +2017,13 @@ wss.on('connection', (newCC) => {
     }
     if (ll && ll.readyState === WebSocket.OPEN) {
       ll.send(processed);
+      if (outAction === 'send_private_msg' || outAction === 'send_group_msg') metrics.outbound.attempts++;
     } else {
       if (outboundQueue.length < MAX_QUEUE) {
         outboundQueue.push(processed);
+        if (outAction === 'send_private_msg' || outAction === 'send_group_msg') metrics.outbound.errors++;
       }
+      markQueueDepth('outboundDepthHighWater', outboundQueue.length);
     }
     // Mirror to shelter-gateway (non-blocking, best-effort)
     if (mirror && mirror.readyState === WebSocket.OPEN) {

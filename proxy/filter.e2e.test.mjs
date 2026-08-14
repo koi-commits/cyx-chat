@@ -31,12 +31,23 @@ function check(name, cond, extra = '') {
 
 // ---- 假 LLOneBot：WS server，记录收到的出站消息；llConn 用于向 filter 注入 ko'i 入站 ----
 let llConn = null;
+let messageIdSeq = 1000; // 假 LLOneBot 的送达回执 message_id 自增
 const outbound = []; // filter.js → 假 LLOneBot 的出站消息（原始 JSON string）
 const llWss = new WebSocketServer({ port: LPORT });
 llWss.on('connection', (ws) => {
   llConn = ws;
   console.log('[harness] fake LLOneBot: filter connected');
-  ws.on('message', (data) => outbound.push(data.toString()));
+  ws.on('message', (data) => {
+    const raw = data.toString();
+    outbound.push(raw);
+    // 像真实 LLOneBot 一样回执：带 echo 的出站动作 → 回 status:ok + message_id（filter /send 的真实送达回执，M4.3 audit）
+    try {
+      const m = JSON.parse(raw);
+      if (m && m.echo) {
+        ws.send(JSON.stringify({ status: 'ok', retcode: 0, data: { message_id: ++messageIdSeq }, echo: m.echo }));
+      }
+    } catch {}
+  });
 });
 function sendInbound(obj) { if (llConn) llConn.send(JSON.stringify(obj)); }
 
@@ -130,6 +141,7 @@ async function main() {
   const h0 = await getHealth();
   check('health: ccAlive=true', h0.ccAlive === true, JSON.stringify(h0));
   check('health: llAlive=true', h0.llAlive === true, JSON.stringify(h0));
+  check('health: metrics 摘要字段存在（M4.3）', h0.metrics && h0.metrics.outbound && h0.metrics.inject && typeof h0.metrics.dropsTotal === 'number', JSON.stringify(h0));
 
   // —— 1. idle 时 /inject → 驱动 cyx 实时回应 → 改写送达 ko'i ——
   const before1 = outbound.length;
@@ -194,8 +206,16 @@ async function main() {
   const before4 = outbound.length;
   const r4s = await post('/send', { text: '兜底文案：该睡了（测试）', safety: false });
   check('/send: delivered', r4s.status === 'delivered', JSON.stringify(r4s));
+  check('/send: 真实回执 phase=delivered（M4.3 audit）', r4s.phase === 'delivered' && typeof r4s.messageId === 'number', JSON.stringify(r4s));
   const fb = outbound.slice(before4).map(JSON.parse).find((m) => textOf(m).includes('兜底文案'));
   check('/send: 兜底文案送达 ko\'i', !!fb, JSON.stringify(outbound.slice(before4)));
+
+  // —— 4b. /metrics 端点（M4.3 可观测性）——
+  const m1 = await fetch(`http://127.0.0.1:${IPORT}/metrics`).then((r) => r.json());
+  check('metrics: 形状完整（drops/queue/outbound/inject/uptimeMs）',
+    m1 && m1.drops && m1.queue && m1.outbound && m1.inject && typeof m1.uptimeMs === 'number', JSON.stringify(m1));
+  check('metrics: outbound.attempts + delivered 已计', m1.outbound.attempts >= 1 && m1.outbound.delivered >= 1, JSON.stringify(m1.outbound));
+  check('metrics: 兜底直发计入 inject.library', m1.inject.library >= 1, JSON.stringify(m1.inject));
 
   // —— 5. 回归：普通出站 + 镜像广播不受影响 ——
   const mirrored = [];
