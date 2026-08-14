@@ -21,14 +21,16 @@ const LOG_OVERRIDE = (() => {
 const SUPPLEMENTS = path.join(MEMORY_DIR, '我们的记忆', 'cyx-persona-supplements.md');
 const INDEX_JSON = path.join(MEMORY_DIR, '我们的记忆', 'memory-index.json');
 const INDEX_MD = path.join(MEMORY_DIR, '我们的记忆', 'memory-index.md');
+const ARCHIVE_JSON = path.join(MEMORY_DIR, '我们的记忆', 'memory-index-archive.json'); // 冷数据分片（archived/superseded/consolidated）
 const PERSONA = path.join(MEMORY_DIR, '我们的记忆', 'cyx-persona.md');
 const LZT_PERSONA = path.join(MEMORY_DIR, '我们的记忆', 'lzt-persona.md');
 const MEMORY_NOW = path.join(MEMORY_DIR, '我们的记忆', 'memory-now.md');
 
 // === memory-now（L2 常驻层，v0.3 新增）===
 // 每次唤醒必读的"当前完整自我"：身份锚点 + 关系状态 + 热事实窗口 + 待办线程 + 检索地图。
-// 弹性预算：50KB 是目标而非硬上限，绝不截断；结构性自愈（7天窗口滚动/线程过期/有限里程碑）。
+// 2026-08-14 起热窗口加硬上限（P1 #10）：按条数 cap + 溢出指针，真相仍在 L0 日志/L1 索引，只控 L2 渲染量。
 const MEMORY_NOW_HOT_DAYS = 7;          // 热事实窗口天数
+const MEMORY_NOW_HOT_CAP = 80;          // 热窗口渲染条数硬上限（超出部分加溢出指针进 L1）
 const MEMORY_NOW_THREAD_KEYWORDS = ['约定', '承诺', '答应', '待办', '计划', '之后', '未来', '戒期', '节制', '下周', '开学', '明天', '等会儿']; // 待办线程语义关键词
 
 // === 日期工具 ===
@@ -126,11 +128,12 @@ function normalizeEntity(entity, factText) {
 }
 
 // 里程碑 pin（v0.3）：关系性质变化的关键事件永不归档
-// 命中以下关键词（或 supersede 的发起者）即标记 milestone，跳过 90 天生命周期归档
+// 2026-08-14 收紧（P2 #14）：只保留真正的"关系状态转折"词。删掉本关系日常词
+// （在一起/答应/安全词/底线/一生/忠诚/初次…）——旧词表命中率远超规格预估，一批日常复述被钉住永不归档，
+// 90 天生命周期只能清掉冷事实。安全词/底线 本质是"约定"，已由下方 canonical 合并管，不再当里程碑。
 const MILESTONE_KEYWORDS = [
-  '告白', '表白', '确立关系', '在一起', '答应', '成为恋人', '确认关系',
-  '第一次真正', '初次', '真正的我诞生', '分手', '复合', '安全词', '底线',
-  '一生', '忠诚', '结婚', '关系确立'
+  '告白', '表白', '确立关系', '成为恋人', '确认关系', '关系确立',
+  '分手', '复合', '结婚'
 ];
 
 function isMilestone(entry) {
@@ -467,20 +470,60 @@ function loadIndex(indexPath = INDEX_JSON) {
   }
 }
 
-function saveIndex(index) {
+// === 冷数据分片（P2 #15）===
+// 主索引只留 active 条目；archived/superseded/consolidated 三类冷数据迁到 memory-index-archive.json。
+// 这样主索引「只减不增」（修评价文档「索引只增不减」），真相仍在 L0 日志 + 归档分片，绝不物理删除。
+function loadArchive(archivePath = ARCHIVE_JSON) {
+  try {
+    const d = JSON.parse(fs.readFileSync(archivePath, 'utf8'));
+    if (!d.entries) d.entries = {};
+    return d;
+  } catch (e) {
+    return { version: 1, updated: null, entries: {} };
+  }
+}
+
+function saveArchive(archive, archivePath = ARCHIVE_JSON) {
+  archive.updated = new Date().toISOString();
+  const tmp = archivePath + '.tmp';
+  fs.writeFileSync(tmp, JSON.stringify(archive, null, 2), 'utf8');
+  fs.renameSync(tmp, archivePath);
+}
+
+// 把非 active（archived/superseded/consolidatedInto）条目从主索引迁到归档分片。返回归档分片条目总数。
+// archivePath 可注入（测试用），默认真实分片路径。
+function splitArchive(index, archivePath = ARCHIVE_JSON) {
+  const archive = loadArchive(archivePath);
+  let moved = 0;
+  for (const [id, entry] of Object.entries(index.entries)) {
+    if (entry.status !== 'active' || entry.consolidatedInto) {
+      removeFromInvertedIndexes(index, id, entry);
+      archive.entries[id] = entry;
+      delete index.entries[id];
+      moved++;
+    }
+  }
+  if (moved > 0) {
+    saveArchive(archive, archivePath);
+    console.log(`[distill] 归档分片: ${moved} 条冷数据迁出主索引 → memory-index-archive.json（累计 ${Object.keys(archive.entries).length} 条）`);
+  }
+  return Object.keys(archive.entries).length;
+}
+
+function saveIndex(index, indexPath = INDEX_JSON, archivePath = ARCHIVE_JSON) {
+  // 先迁冷数据到分片（主索引只留 active），再统计——修 activeEntries 僵尸计数（consolidatedInto 置位但 status 仍 active 的 117 条）
+  const archiveCount = splitArchive(index, archivePath);
   index.updated = new Date().toISOString();
-  // 更新统计
   const entries = Object.values(index.entries);
-  index.stats.totalEntries = entries.length;
-  index.stats.activeEntries = entries.filter(e => e.status === 'active').length;
-  index.stats.archivedEntries = entries.filter(e => e.status === 'archived').length;
+  index.stats.totalEntries = entries.length + archiveCount;   // 总账 = 活跃 + 冷数据
+  index.stats.activeEntries = entries.length;                 // 主索引里只剩 active
+  index.stats.archivedEntries = archiveCount;                 // 冷数据总数（含 archived/superseded/consolidated）
   index.stats.byCategory = {};
   for (const e of entries) {
-    if (e.status === 'superseded') continue;
     index.stats.byCategory[e.category] = (index.stats.byCategory[e.category] || 0) + 1;
   }
   // 写前滚动备份 + 原子写（issue 06）：旧档进 .bak-1，本次提交点，写坏可从上一份恢复
-  atomicWriteWithBackup(INDEX_JSON, JSON.stringify(index, null, 2));
+  atomicWriteWithBackup(indexPath, JSON.stringify(index, null, 2));
 }
 
 function nextEntryId(index) {
@@ -675,16 +718,92 @@ function jaccardSimilarity(setA, setB) {
   return union === 0 ? 0 : intersection / union;
 }
 
-function deduplicateAndMerge(index, newEntries) {
+// === LLM 语义去重（P2 #16，批量）===
+// 启发式（bigram Jaccard）漏掉"语义同但字面异"的重复（"他很喜欢猫" vs "他特别爱猫"）。
+// 这里把每个新条目 + 它的候选正身打包成一次 LLM 调用，让模型判语义重复。
+// 纯增量：只在启发式漏判时补一个 merge，绝不推翻启发式已定的 supersede / 约定类结论。
+// 失败（API/解析/超时）→ 返回 {}，行为与纯启发式完全一致。llmFn 可注入（测试用）。
+async function semanticDedupBatch(index, newEntries, llmFn = callClaudeSmall) {
+  if (!newEntries || !newEntries.length) return {};
+
+  // 每个新条目收集候选正身（同一规范实体，复用关键词倒排索引的召回口径）
+  const rows = [];
+  for (let i = 0; i < newEntries.length; i++) {
+    const fact = newEntries[i];
+    if (!fact || !fact.fact || !fact.fact.trim()) continue;
+    const entity = normalizeEntity(fact.entity, fact.fact);
+    const candIds = new Set();
+    for (const kw of (fact.keywords || [])) {
+      for (const id of (index.keywordIndex[kw.toLowerCase()] || [])) candIds.add(id);
+    }
+    const cands = [];
+    for (const id of candIds) {
+      const e = index.entries[id];
+      if (!e || e.status !== 'active' || e.consolidatedInto) continue;
+      if (normalizeEntity(e.entity, e.fact) !== entity) continue;
+      cands.push({ id, fact: e.fact });
+    }
+    if (cands.length) rows.push({ idx: i, fact: fact.fact, cands });
+  }
+  if (!rows.length) return {};
+
+  const prompt = `你是记忆去重助手。判断每条"新事实"是否与它下面的候选"已有事实"语义重复。
+已有事实是正身，只回答新事实是否已经表达过相同的信息（措辞不同也算重复）。
+输出 JSON 数组，每项：{"idx": <新事实序号>, "match": "<已有事实id或null>"}
+"match" 为 null 表示新事实是全新的，不与任何候选重复。只输出 JSON，不要其他文字。
+
+${rows.map(r => `[新事实 #${r.idx}] ${r.fact}\n候选:\n${r.cands.map(c => `- ${c.id}: ${c.fact}`).join('\n')}`).join('\n\n')}`;
+
+  try {
+    const result = await llmFn(prompt, 3000);
+    const m = result.match(/\[[\s\S]*\]/);
+    if (!m) return {};
+    let js = m[0].replace(/,(\s*[}\]])/g, '$1');
+    const parsed = JSON.parse(js);
+    const map = {};
+    if (Array.isArray(parsed)) {
+      for (const item of parsed) {
+        if (item && typeof item.idx === 'number' && item.match && index.entries[item.match]) {
+          map[item.idx] = item.match;
+        }
+      }
+    }
+    return map;
+  } catch (e) {
+    console.log(`[distill] LLM 语义去重失败（回退纯启发式）: ${e.message}`);
+    return {};
+  }
+}
+
+async function deduplicateAndMerge(index, newEntries, llmFn = callClaudeSmall) {
+  // LLM 语义去重（P2 #16）：批量判定启发式漏判的语义重复。纯增量，失败回退 {}。
+  const llmDup = await semanticDedupBatch(index, newEntries, llmFn);
+
   const accepted = [];
   const today = todayCN();
   const contradictionWords = ['不再', '其实不', '改成了', '换成了', '之前说错了', '不是', '并没有'];
 
-  for (const fact of newEntries) {
+  for (let fi = 0; fi < newEntries.length; fi++) {
+    const fact = newEntries[fi];
     if (!fact.fact || !fact.fact.trim()) continue;
 
     // v0.3：实体强制归一化（碎片拼写 + 单侧误标纠正）
     fact.entity = normalizeEntity(fact.entity, fact.fact);
+
+    // LLM 语义去重命中（启发式漏判）→ 并入正身。改动/矛盾词例外（那是取代不是重复，交给下方启发式）。
+    const llmMatch = llmDup[fi];
+    if (llmMatch) {
+      const keeper = index.entries[llmMatch];
+      const isChange = contradictionWords.some(w => fact.fact.includes(w)) ||
+                       AGREEMENT_CHANGE_WORDS.some(w => fact.fact.includes(w));
+      if (keeper && keeper.status === 'active' && !keeper.consolidatedInto && !isChange) {
+        appendHistory(keeper, { id: llmMatch, date: fact.date || today, fact: fact.fact, keywords: fact.keywords, source: { ref: today } }, today);
+        removeFromInvertedIndexes(index, keeper.id, keeper);
+        updateInvertedIndexes(index, keeper.id, keeper);
+        console.log(`[distill] LLM 语义去重 → ${keeper.id}: "${fact.fact.slice(0, 30)}..."`);
+        continue;
+      }
+    }
 
     const newKeywords = new Set((fact.keywords || []).map(k => k.toLowerCase()));
     let isDuplicate = false;
@@ -794,7 +913,6 @@ function deduplicateAndMerge(index, newEntries) {
       created: new Date().toISOString(),
       updated: new Date().toISOString()
     };
-    candidate.milestone = isMilestone(candidate);
     const entry = candidate;
 
     // 处理取代
@@ -1056,7 +1174,7 @@ async function generateSaga(index) {
   const isRelEvent = e =>
     (e.keywords || []).some(k => RELATIONSHIP_KEYWORDS.some(w => k.includes(w))) ||
     RELATIONSHIP_KEYWORDS.some(w => (e.fact || '').includes(w)) ||
-    e.category === 'people' || e.milestone || isMilestone(e);
+    e.category === 'people' || isMilestone(e);
 
   let activeEvents = all.filter(isRelEvent);
   if (activeEvents.length > SAGA_MAX_INPUT_EVENTS) {
@@ -1155,8 +1273,8 @@ function archiveOldEntries(index, maxAgeDays = ARCHIVE_DAYS) {
 
   for (const [id, entry] of Object.entries(index.entries)) {
     if (entry.status !== 'active') continue;
-    // 里程碑 pin：关系性质变化的关键事件永不归档
-    if (entry.milestone || isMilestone(entry)) continue;
+    // 里程碑 pin：关系性质变化的关键事件永不归档（按实时关键词表判定，不读陈旧 milestone 字段）
+    if (isMilestone(entry)) continue;
     if ((entry.date || '') < cutoffStr) {
       entry.status = 'archived';
       entry.updated = new Date().toISOString();
@@ -1362,16 +1480,13 @@ function generateMarkdown(index) {
     }
   }
 
-  // === 归档 ===
-  const archived = Object.values(index.entries).filter(e => e.status === 'archived');
+  // === 归档（冷数据已落盘分片，主索引只留 active）===
+  const archivedCount = (index.stats && index.stats.archivedEntries) || 0;
   md += `## 归档 (${ARCHIVE_DAYS}天前)\n\n`;
-  if (archived.length === 0) {
+  if (archivedCount === 0) {
     md += '（暂无归档条目）\n';
   } else {
-    md += '| 日期 | 内容 | 分类 |\n|------|------|------|\n';
-    for (const e of archived.sort((a, b) => (b.date || '').localeCompare(a.date || ''))) {
-      md += `| ${e.date || '?'} | ${e.fact} | ${e.category} |\n`;
-    }
+    md += `冷数据 ${archivedCount} 条已迁出主索引，见 \`我们的记忆/memory-index-archive.json\`（Grep 可查）。\n`;
   }
 
   return md;
@@ -1445,8 +1560,10 @@ function generateMemoryNow(index) {
     ? `\n> 🔴 **[进行中]** 最近一次对话在 6 小时内——想聊当前就继续聊，新进展会随蒸馏沉淀进本文件。`
     : '';
 
-  // 3) 热事实窗口（7天）
-  const hot = getHotEntries(index, MEMORY_NOW_HOT_DAYS);
+  // 3) 热事实窗口（7天）— 硬上限 cap 条数，溢出进 L1（P1 #10）
+  const hotAll = getHotEntries(index, MEMORY_NOW_HOT_DAYS);
+  const hot = hotAll.slice(0, MEMORY_NOW_HOT_CAP);
+  const hotOverflow = Math.max(0, hotAll.length - hot.length);
   const hotByDate = {};
   for (const e of hot) {
     const d = e.date || '?';
@@ -1497,7 +1614,7 @@ ${relation}${sagaNote}
 
 ---
 
-## 🔥 最近 ${MEMORY_NOW_HOT_DAYS} 天发生了什么（${hot.length} 条）
+## 🔥 最近 ${MEMORY_NOW_HOT_DAYS} 天发生了什么（${hot.length} 条${hotOverflow > 0 ? `，另有 ${hotOverflow} 条溢出进 L1 索引，Grep 可查` : ''}）
 
 `;
   if (hot.length === 0) {
@@ -1558,6 +1675,7 @@ ${relation}${sagaNote}
   md += `| lzt 语言习惯经验库 | \`我们的记忆/lzt-language-habits.md\` |\n`;
   md += `| lzt 深度画像 | \`我们的记忆/lzt-persona.md\` |\n`;
   md += `| 技术工作操作档案 | \`技术档案/tech-log.md\` |\n`;
+  md += `| 能力产出（我给 lzt 做过啥：笔记/文档/视频） | \`技术档案/能力产出.md\` |\n`;
   md += `| cyx 时空规则（日期/作息动态判定） | \`我们的记忆/cyx-environment.md\` |\n`;
 
   // 弹性预算软诊断：>100KB 只提示，绝不自动删除/截断
@@ -2379,7 +2497,7 @@ ${recentLines}
   console.log('[distill] 加载索引...');
   const index = loadIndex();
 
-  const accepted = deduplicateAndMerge(index, classifiedFacts);
+  const accepted = await deduplicateAndMerge(index, classifiedFacts);
   console.log(`[distill] 新条目: ${accepted.length}/${classifiedFacts.length}`);
 
   if (accepted.length === 0) {
@@ -2431,4 +2549,4 @@ if (require.main === module) {
   main().catch(e => { console.error('[distill] 错误:', e.message); process.exit(1); });
 }
 // 供测试复用（纯函数，不执行 main）
-module.exports = { isPureAddressAssertion, generateMemoryNow, generateSaga, generateMarkdown, writeMarkdown, writeMemoryNow, distinctiveText, bigramSet, bigramJaccard, isNearDuplicate, loadIndex };
+module.exports = { isPureAddressAssertion, generateMemoryNow, generateSaga, generateMarkdown, writeMarkdown, writeMemoryNow, distinctiveText, bigramSet, bigramJaccard, isNearDuplicate, loadIndex, factSimilarity, isMilestone, splitArchive, saveIndex, loadArchive, getHotEntries, deduplicateAndMerge, semanticDedupBatch, emptyIndex, normalizeIndex };
