@@ -43,4 +43,4 @@ function sanitizeOutboundMessage(message) {
   return message;
 }
 
-module.exports = { sanitizeOutboundText, sanitizeOutboundMessage, FOOTER_RE, BRACKET_RE, TOOL_JSON_RE };
+module.exports = { sanitizeOutboundText, sanitizeOutboundMessage };
