@@ -8,7 +8,7 @@ const fs = require('fs');
 const path = require('path');
 const { writePid, releasePid } = require('./distill-liveness');
 const { fetchWithTimeout } = require('./fetch-timeout');
-const { atomicWriteWithBackup, restoreLatest } = require('./index-backup');
+const { atomicWriteWithBackup, readLatestBackup } = require('./index-backup');
 
 const MEMORY_DIR = "C:/Users/ko'i/.claude/projects/D--Claude-code/memory";
 const CONV_LOG = path.join(MEMORY_DIR, '时间线', 'cyx-conversation-log.md');
@@ -436,19 +436,31 @@ function emptyIndex() {
   return normalizeIndex({ version: 1, updated: null, entries: {}, keywordIndex: {}, entityIndex: {}, timeline: {}, runCount: 0 });
 }
 
-function loadIndex() {
+// indexPath 参数化，测试注入临时路径；默认读真实 INDEX_JSON。
+function loadIndex(indexPath = INDEX_JSON) {
   const parse = () => {
-    const raw = fs.readFileSync(INDEX_JSON, 'utf8');
+    const raw = fs.readFileSync(indexPath, 'utf8');
     return normalizeIndex(JSON.parse(raw));
   };
   try {
     return parse();
   } catch (e) {
-    // 索引缺失/损坏 → 先从最新备份恢复，避免静默失忆（issue 06）
-    if (restoreLatest(INDEX_JSON)) {
+    // 索引缺失/损坏 → 先读最新备份恢复，避免静默失忆（issue 06）
+    const restored = readLatestBackup(indexPath);
+    if (restored !== null) {
       try {
-        console.log('[distill] memory-index.json 损坏，已从最新备份恢复。');
-        return parse();
+        const idx = normalizeIndex(JSON.parse(restored));
+        if (PREVIEW) {
+          // 彩排/--dry/--fixture：只读备份进内存，绝不写回磁盘（红线：彩排不污染线上）
+          console.log('[distill] [预览] memory-index.json 损坏，仅内存读取最新备份，不写回。');
+        } else {
+          // 生产：写回治愈（用 tmp→rename 而非 atomicWriteWithBackup，避免把坏档再备份进 .bak-1 覆盖好备份）
+          const tmp = indexPath + '.tmp';
+          fs.writeFileSync(tmp, JSON.stringify(idx, null, 2), 'utf8');
+          fs.renameSync(tmp, indexPath);
+          console.log('[distill] memory-index.json 损坏，已从最新备份恢复。');
+        }
+        return idx;
       } catch (e2) { /* 备份也坏 → 落到全新初始化 */ }
     }
     return emptyIndex();
@@ -2419,4 +2431,4 @@ if (require.main === module) {
   main().catch(e => { console.error('[distill] 错误:', e.message); process.exit(1); });
 }
 // 供测试复用（纯函数，不执行 main）
-module.exports = { isPureAddressAssertion, generateMemoryNow, generateSaga, generateMarkdown, writeMarkdown, writeMemoryNow, distinctiveText, bigramSet, bigramJaccard, isNearDuplicate };
+module.exports = { isPureAddressAssertion, generateMemoryNow, generateSaga, generateMarkdown, writeMarkdown, writeMemoryNow, distinctiveText, bigramSet, bigramJaccard, isNearDuplicate, loadIndex };

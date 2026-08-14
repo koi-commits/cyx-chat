@@ -6,7 +6,7 @@ const fs = require('fs');
 const os = require('os');
 const path = require('path');
 
-const { bakPath, rollingBackup, atomicWriteWithBackup, restoreLatest, BACKUP_KEEP } = require('./index-backup');
+const { bakPath, rollingBackup, atomicWriteWithBackup, readLatestBackup, restoreLatest, BACKUP_KEEP } = require('./index-backup');
 
 function tmpFile(name) {
   return path.join(os.tmpdir(), `index-backup-test-${process.pid}-${name}.json`);
@@ -81,5 +81,24 @@ test('restoreLatest: 无任何备份 → false（不动原档）', () => {
     write(f, 'x');
     assert.strictEqual(restoreLatest(f), false);
     assert.strictEqual(read(f), 'x', '无备份时不改动原档');
+  } finally { cleanup(f); }
+});
+
+test('readLatestBackup: 返回最新 .bak-1 原文（只读，不写回）', () => {
+  const f = tmpFile('readbak');
+  try {
+    write(f, 'cur');
+    rollingBackup(f);            // .bak-1 = cur
+    write(f, 'newer'); rollingBackup(f); // .bak-1 = newer, .bak-2 = cur
+    assert.strictEqual(readLatestBackup(f), 'newer', '应返回 .bak-1 而非 .bak-2');
+    assert.strictEqual(read(f), 'newer', '只读，不改动原档');
+  } finally { cleanup(f); }
+});
+
+test('readLatestBackup: 无任何备份 → null', () => {
+  const f = tmpFile('readnobak');
+  try {
+    write(f, 'x');
+    assert.strictEqual(readLatestBackup(f), null);
   } finally { cleanup(f); }
 });
