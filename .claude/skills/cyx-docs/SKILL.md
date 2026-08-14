@@ -53,6 +53,16 @@ python -c "import sys; sys.path.insert(0, r'D:/tools/py-docs'); from reportlab.p
 - 报错：把错误自己消化掉，重新拼一条更简单的命令（先最小 demo 跑通再加内容）
 - 库没装上/路径错：确认 `D:\tools\py-docs` 存在，重试一次
 
+## 产出登记（做完必做）
+
+产出后追加一行到 `C:\Users\ko'i\.claude\projects\D--Claude-code\memory\技术档案\能力产出.md`（UTF-8）：
+
+    - <YYYY-MM-DD> · cyx-docs · <文件名> · <一句话总结>
+
+例：`- 2026-08-14 · cyx-docs · 学习计划.docx · 帮 lzt 做的学习计划表`
+
+这样 cyx 之后被问"你之前帮我做过啥"能翻到，不忘记给 lzt 的产出。
+
 ## ⛔ 红线
 
 - 只生成 lzt 明确要的文档

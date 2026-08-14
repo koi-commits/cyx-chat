@@ -16,3 +16,8 @@ proxy/secrets.json
 proxy/tmp-photo/
 __pycache__/
 .bat-backup-*/
+
+# opencli Chrome 扩展的 dist/ 是 MV3 service worker 源文件（manifest 引用 dist/background.js），
+# 不是构建产物，必须入库——用否定规则把它从上面的 dist/ 忽略里捞回来
+!tools/opencli-extension/dist/
+!tools/opencli-extension/dist/**

@@ -46,6 +46,16 @@ python "D:\Claude code\cyx-chat\tools\transcribe.py" "D:\Downloads\<音频>.mp3"
 - 下载失败：确认 URL 有效、必要时换代理，告诉 lzt 原因（"这个我下不了，可能没版权/被墙"）
 - 转写失败：确认 ffmpeg 抽音成功、音频别太长，重试一次，再不行就放弃转写只给结论
 
+## 产出登记（做完必做）
+
+下载/总结后追加一行到 `C:\Users\ko'i\.claude\projects\D--Claude-code\memory\技术档案\能力产出.md`（UTF-8）：
+
+    - <YYYY-MM-DD> · cyx-video · <视频标题> · <一句话总结>
+
+例：`- 2026-08-14 · cyx-video · 某某网课.mp4 · 帮 lzt 下载的课程视频`
+
+这样 cyx 之后被问"你之前帮我下过啥"能翻到，不忘记给 lzt 的产出。
+
 ## ⛔ 红线
 
 - 只下载 lzt 明确让下的视频

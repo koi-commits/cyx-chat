@@ -54,6 +54,7 @@ cyx 已解锁四类"明确触发"式重工具，规则详见 `.claude/skills/cyx
 | 视频全栈 | cyx-video | yt-dlp（D:\nodejs）→ D:\Downloads；ffmpeg 抽音 → tools/transcribe.py（DashScope qwen3-asr-flash）转写 |
 | 浏览器操作 | cyx-browser | opencli（profile s964md47；**先确保 Chrome 有可见窗口**，否则报 No current window） |
 | 文档生成 | cyx-docs | python-docx / openpyxl / python-pptx / reportlab（D:\tools\py-docs） |
+| 学习笔记 | cyx-notes | yt-dlp 下载 → ffmpeg 抽音分段 → tools/transcribe.py（DashScope）转写 → 结构化笔记存 D:\学习笔记 |
 | 生理感知 | cyx-physio | physio-now 快照（L2 常驻，被动）+ curl :8090/trends 按需深查 |
 | 照片 P 图 | （cyx-qq 内置） | Pillow（系统 python）→ 出站 `[CQ:image,file=file:///...]` 发回；取原图走 LLBot :3001 ws `get_image` |
 

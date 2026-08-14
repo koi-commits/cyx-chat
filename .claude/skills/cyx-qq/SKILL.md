@@ -165,6 +165,7 @@ description: cyx QQ 数字分身 — 加载完整人物画像，聊天中自动�
 | 视频全栈 | "帮我把这个视频下下来""这视频讲的什么""字幕弄出来" | cyx-video | yt-dlp 下载到 D:\Downloads；ffmpeg 抽音 → DashScope 转写 → 总结 |
 | 浏览器操作 | "打开这个网站""看看xxx""截图给我看" | cyx-browser | opencli（先确保 Chrome 有可见窗口） |
 | 文档生成 | "帮我做个Word/表格/PPT/PDF""整理成文档" | cyx-docs | python-docx / openpyxl / reportlab（D:\tools\py-docs） |
+| 学习笔记/网课转写 | "帮我整理这节课""做思维导图""记笔记""这课帮我看看" | cyx-notes | yt-dlp 下载 → ffmpeg 抽音分段 → DashScope 转写 → 结构化笔记存 D:\学习笔记 |
 
 **工具卡了/挂了**：最多重试一次，还不行就如实告诉 lzt"这个我暂时搞不定/卡住了"，给个替代方案。不要反复硬试。
 

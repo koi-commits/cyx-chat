@@ -12,8 +12,25 @@ lzt 没明确让你去开网页 → 不要用。
 
 ## 工具链
 
-- **opencli**：`D:\nodejs\opencli.cmd`（已在 PATH），profile = `s964md47`
-- 控制的浏览器是 lzt 的 Chrome（opencli Browser Bridge 扩展已连接）
+- **opencli**：`D:\nodejs\opencli.cmd`（v1.8.6，已在 PATH），控制 lzt 的 Chrome
+- **profile 别名**：`s964md47`（指向 lzt 的 Chrome 主 profile，首次安装时用 `opencli profile rename` 建）
+- **浏览器桥扩展**：OpenCLI 扩展（MV3）连本地 daemon（:19825）——这是 opencli 能控制 Chrome 的前提
+
+## ⚠️ 首次安装（一次性，扩展没装才需要）
+
+扩展已解压在 `D:\Claude code\cyx-chat\tools\opencli-extension\`，但必须手动载入 Chrome：
+
+1. Chrome 打开 `chrome://extensions/` → 右上角开「开发者模式」
+2. 点「加载已解压的扩展程序」→ 选 `D:\Claude code\cyx-chat\tools\opencli-extension\`
+3. 看到「OpenCLI」扩展图标即成功；跑 `opencli doctor` 应显示 `[OK] Extension: connected`
+4. 建 profile 别名（一次性）：
+   ```bash
+   opencli profile list                         # 看连上的 Chrome profile（contextId）
+   opencli profile rename <contextId> s964md47  # 把真 contextId 别名成 s964md47
+   opencli profile use s964md47                 # 设为默认
+   ```
+
+**还没装/没连上**（`opencli doctor` 报 "Extension: not connected"）：提醒 ko'i 按上面 1-3 步装一下，装完再用本 skill，否则 `bind` 必失败。
 
 ## ⚠️ 关键前提：Chrome 必须有可见窗口
 
@@ -41,6 +58,7 @@ cmd /c start "" "C:\Program Files\Google\Chrome\Application\chrome.exe" "https:/
 ## 失败处理
 
 - "No current window"：按上面先拉 Chrome 窗口
+- "Extension not connected" / 找不到 profile：`opencli doctor` 诊断；扩展没装按「首次安装」补
 - 页面反爬/验证码/登录墙：告诉 lzt"这个网站挡我，进不去"，不硬闯、不试密码
 - 卡住：直接说搞不定，不反复操作
 
