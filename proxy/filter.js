@@ -55,9 +55,22 @@ try {
 }
 // 贴纸索引：key = "packId:emojiId"
 const STICKER_INDEX = new Map();
-for (const s of STICKER_LIB) {
-  if (s.packId && s.id) STICKER_INDEX.set(`${s.packId}:${s.id}`, s);
+// issue 07：collector 运行时追加 lzt 贴纸，索引须能重载——否则新贴纸要等 filter 重启才识别。
+function rebuildStickerIndex(lib) {
+  STICKER_INDEX.clear();
+  for (const s of lib) {
+    if (s.packId && s.id) STICKER_INDEX.set(`${s.packId}:${s.id}`, s);
+  }
 }
+function reloadStickerLibrary() {
+  try {
+    const fresh = JSON.parse(fs.readFileSync(STICKER_LIB_PATH, 'utf8'));
+    if (!Array.isArray(fresh)) return;
+    STICKER_LIB = fresh;
+    rebuildStickerIndex(fresh);
+  } catch (e) { /* 读失败保留旧索引 */ }
+}
+rebuildStickerIndex(STICKER_LIB);
 // 贴纸别名映射：key = "packName-name" → "file:///绝对路径"（出站替换用，直接注入 image segment）
 // 磁盘实际文件名格式: (packName) name.png
 const STICKER_ALIAS_MAP = new Map();
@@ -65,7 +78,7 @@ const STICKER_FAV_DIR = path.join(__dirname, '..', 'stickers', 'favorites');
 for (const s of STICKER_LIB) {
   if (s.from === 'lzt') continue; // issue 07：lzt 贴纸无 favorites 文件，不进出站别名
   if (s.packName && s.name) {
-    const diskName = `(${s.packName}) ${s.name}.png`;
+    const diskName = stickerUtil.favoritesDiskName(s.packName, s.name);
     const absPath = path.join(STICKER_FAV_DIR, diskName);
     if (fs.existsSync(absPath)) {
       STICKER_ALIAS_MAP.set(`${s.packName}-${s.name}`,
@@ -602,8 +615,17 @@ async function recognizeSticker(task) {
   }
   const desc = result.result;
   if (desc) {
-    libEntry.description = desc;
-    try { stickerUtil.atomicWriteJson(STICKER_LIB_PATH, STICKER_LIB); } catch {}
+    try {
+      // 并发保护：重新读盘回写描述，避免 clobber collector 刚追加的 lzt 贴纸（filter/collector 双进程写同一库）
+      const fresh = JSON.parse(fs.readFileSync(STICKER_LIB_PATH, 'utf8'));
+      if (Array.isArray(fresh)) {
+        const target = fresh.find(e => `${e.packId}:${e.id}` === key);
+        if (target) target.description = desc;
+        stickerUtil.atomicWriteJson(STICKER_LIB_PATH, fresh);
+        STICKER_LIB = fresh;
+        rebuildStickerIndex(fresh);
+      }
+    } catch {}
     console.log(`[filter] sticker described: ${libEntry.packName}-${libEntry.name} → ${desc.slice(0, 40)}...`);
     return { desc: `[贴纸画面] ${libEntry.packName}-${libEntry.name}：${desc}`, error: null, timedOut: false, needsFallback: false };
   }
@@ -680,6 +702,11 @@ function sanitizeInbound(raw) {
 
     const converted = [];
     const tasks = [];
+
+    // issue 07：lzt 贴纸入库后需即时可识别——发现贴纸 segment 先重载库（避免等 filter 重启）
+    if (msg.message.some(s => s.type === 'market_face' || s.type === 'mface')) {
+      reloadStickerLibrary();
+    }
 
     for (const seg of msg.message) {
       if (seg.type === 'image') {
