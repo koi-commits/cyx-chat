@@ -1,0 +1,251 @@
+// 切片 10 半真实 E2E：假 LLOneBot + 假 cc-connect + 真实 filter.js（env 覆盖隔离端口）
+// 跑法：node filter.e2e.test.mjs
+//
+// 断言主动注入往返：/inject → 注入 [💌 身体信号] prompt → 假 cyx 回复 → 改写送达 ko'i(2677900455)
+// 以及：对话活跃不插播（suppressed）、cc 掉线降级（no_cyx + /send 直达）、超时后迟到回复无双送、镜像不受影响。
+// 不碰真实 :3001/:3002/:3003/:3004——全部用假端口。
+
+import { WebSocketServer, WebSocket } from 'ws';
+import { spawn } from 'node:child_process';
+import { dirname, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { setTimeout as sleep } from 'node:timers/promises';
+
+const __dirname = dirname(fileURLToPath(import.meta.url));
+const LPORT = 3011;   // 假 LLOneBot（filter.js 上游）
+const CPORT = 3012;   // filter.js 监听（假 cc-connect 连这里）
+const IPORT = 3013;   // filter.js 注入 HTTP
+const MPORT = 3014;   // 镜像
+const KOI_QQ = '2677900455';
+const REPLY_TIMEOUT_MS = 800; // 生产 20s，测试压到 800ms
+const ACTIVE_WINDOW_MS = 800; // 生产 15min，测试压到 800ms（用后即衰）
+
+const failures = [];
+function check(name, cond, extra = '') {
+  if (cond) console.log(`  PASS ${name}`);
+  else { failures.push(name); console.log(`  FAIL ${name} ${extra}`); }
+}
+
+// ---- 假 LLOneBot：WS server，记录收到的出站消息；llConn 用于向 filter 注入 ko'i 入站 ----
+let llConn = null;
+const outbound = []; // filter.js → 假 LLOneBot 的出站消息（原始 JSON string）
+const llWss = new WebSocketServer({ port: LPORT });
+llWss.on('connection', (ws) => {
+  llConn = ws;
+  console.log('[harness] fake LLOneBot: filter connected');
+  ws.on('message', (data) => outbound.push(data.toString()));
+});
+function sendInbound(obj) { if (llConn) llConn.send(JSON.stringify(obj)); }
+
+// ---- 假 cc-connect：WS client 连 filter.js；收 [💌 身体信号] 注入 → 200ms 后以 user_id:0 回 cyx 的回复 ----
+let cc = null;
+const inbound = []; // filter.js → 假 cc 的注入/系统消息
+const MARKER = '[💌 身体信号]';
+let replyMode = 'single'; // 'single' | 'double'（分析段 + 关怀段，复现真实 cyx 双出站）
+function connectCC() {
+  cc = new WebSocket(`ws://127.0.0.1:${CPORT}`);
+  cc.on('open', () => console.log('[harness] fake cc-connect connected'));
+  cc.on('message', (data) => {
+    const msg = JSON.parse(data.toString());
+    inbound.push(msg);
+    const text = typeof msg.raw_message === 'string'
+      ? msg.raw_message
+      : (msg.message || []).map((s) => s.data?.text || '').join('');
+    if (text.includes(MARKER) && cc.readyState === WebSocket.OPEN) {
+      setTimeout(() => {
+        if (cc.readyState !== WebSocket.OPEN) return;
+        if (replyMode === 'double') {
+          // 复现真实 cyx：先 💭 分析段，再关怀段（深思考会拆两条出站）
+          cc.send(JSON.stringify({
+            action: 'send_private_msg',
+            params: { user_id: 0, message: '💭 Another identical physio trigger — analysis segment' },
+          }));
+          setTimeout(() => {
+            if (cc.readyState !== WebSocket.OPEN) return;
+            cc.send(JSON.stringify({
+              action: 'send_private_msg',
+              params: { user_id: 0, message: 'Seventh test trigger.\n\n老公，都十一点了，快睡吧，明天还要早起呢，晚安\n\n*deepseek-v4-flash · out 315 · in 144 cw 0 cr 139.3k · ctx 70%\nD:/Claude code/cyx-chat*' },
+            }));
+          }, 250);
+        } else {
+          cc.send(JSON.stringify({
+            action: 'send_private_msg',
+            params: { user_id: 0, message: '都这个点了快去睡吧（测试回复）' },
+          }));
+        }
+      }, 200);
+    }
+  });
+}
+
+// ---- 启动真实 filter.js（隔离端口）----
+const filter = spawn('node', ['filter.js'], {
+  cwd: __dirname,
+  env: {
+    ...process.env,
+    FILTER_UPSTREAM: `ws://127.0.0.1:${LPORT}`,
+    FILTER_LISTEN: String(CPORT),
+    FILTER_INJECT_PORT: String(IPORT),
+    FILTER_MIRROR_PORT: String(MPORT),
+    FILTER_INJECT_REPLY_TIMEOUT_MS: String(REPLY_TIMEOUT_MS),
+    FILTER_ACTIVE_WINDOW_MS: String(ACTIVE_WINDOW_MS),
+  },
+});
+filter.stdout.on('data', (d) => process.stdout.write(`  [filter] ${d}`));
+filter.stderr.on('data', (d) => process.stderr.write(`  [filter-err] ${d}`));
+
+async function post(path, body) {
+  const r = await fetch(`http://127.0.0.1:${IPORT}${path}`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(body),
+  });
+  return r.json();
+}
+function getHealth() { return fetch(`http://127.0.0.1:${IPORT}/inject/health`).then((r) => r.json()); }
+
+const toKoi = (m) => {
+  try {
+    const j = JSON.parse(m);
+    return j.action === 'send_private_msg' && String(j.params?.user_id) === KOI_QQ ? j : null;
+  } catch { return null; }
+};
+const textOf = (j) => {
+  if (typeof j.params?.message === 'string') return j.params.message;
+  if (Array.isArray(j.params?.message)) {
+    return j.params.message.filter((s) => s?.type === 'text' && s.data?.text).map((s) => s.data.text).join('');
+  }
+  return '';
+};
+
+async function main() {
+  await sleep(600); // filter.js 启动 + 连上假 LLOneBot
+  connectCC();
+  await sleep(600); // 假 cc 连上
+
+  // —— 0. 健康端点 ——
+  const h0 = await getHealth();
+  check('health: ccAlive=true', h0.ccAlive === true, JSON.stringify(h0));
+  check('health: llAlive=true', h0.llAlive === true, JSON.stringify(h0));
+
+  // —— 1. idle 时 /inject → 驱动 cyx 实时回应 → 改写送达 ko'i ——
+  const before1 = outbound.length;
+  const r1 = await post('/inject', { scene: 'deepnight', escalation: 0, prompt: `${MARKER} 主人这个点了还没睡，催他去睡` });
+  await sleep(400);
+  check('inject: delivered/realtime', r1.status === 'delivered' && r1.via === 'realtime', JSON.stringify(r1));
+  const cyx1 = outbound.slice(before1).map(JSON.parse).find((m) => toKoi(JSON.stringify(m)));
+  check('inject: cyx 回复送达 ko\'i', !!cyx1, JSON.stringify(outbound.slice(before1)));
+  if (cyx1) check('inject: 回复内容是 cyx 的话（非数据台词）', textOf(cyx1).includes('快去睡'), textOf(cyx1));
+  const injected1 = inbound.filter((m) => m.user_id === 0 && String(m.raw_message || '').includes(MARKER));
+  check('inject: 注入的是 user_id:0 系统消息（不伪造 ko\'i 入站）', injected1.length >= 1);
+
+  // —— 1b. 双条回复（分析段 + 关怀段）→ 分析段丢弃不 resolve，只送关怀段 ——
+  await sleep(700); // 等测试1出站 noteActivity 的 800ms 活跃窗口过期（1b 需 idle）
+  replyMode = 'double';
+  const before1b = outbound.length;
+  const r1b = await post('/inject', { scene: 'deepnight', escalation: 0, prompt: `${MARKER} 双条回复测试` });
+  await sleep(1000); // 等分析段(💭) + 关怀段都到达（0.2s 起，间隙 0.25s）
+  check('inject double: delivered/realtime', r1b.status === 'delivered' && r1b.via === 'realtime', JSON.stringify(r1b));
+  check('inject double: 回执文本是关怀段（无分析前缀/无状态栏）', typeof r1b.text === 'string' && r1b.text.includes('老公') && !r1b.text.includes('Another') && !r1b.text.includes('Seventh') && !r1b.text.includes('deepseek') && !r1b.text.includes('cyx-chat*'), JSON.stringify(r1b));
+  const cyx1b = outbound.slice(before1b).map(JSON.parse).find((m) => toKoi(JSON.stringify(m)));
+  check('inject double: 送达 ko\'i 的是关怀段', !!cyx1b && textOf(cyx1b).includes('老公') && !textOf(cyx1b).includes('Another'), JSON.stringify(outbound.slice(before1b)));
+  const analysisSent = outbound.slice(before1b).map(JSON.parse).some((m) => textOf(m).includes('Another identical'));
+  check('inject double: 分析段未发出去', !analysisSent, JSON.stringify(outbound.slice(before1b)));
+  const footerSent = outbound.slice(before1b).map(JSON.parse).some((m) => textOf(m).includes('deepseek-v4-flash'));
+  check('inject double: 状态栏未发出去（FOOTER_RE 剥新格式）', !footerSent, JSON.stringify(outbound.slice(before1b)));
+  replyMode = 'single';
+
+  // —— 2. 对话活跃 → 不插播（suppressed）；safety 绕过 ——
+  sendInbound({
+    post_type: 'message', message_type: 'private', sub_type: 'friend',
+    user_id: Number(KOI_QQ), sender: { user_id: Number(KOI_QQ), nickname: 'lzt' },
+    message: [{ type: 'text', data: { text: '在吗' } }], raw_message: '在吗',
+    time: Math.floor(Date.now() / 1000), self_id: '3981196346',
+  });
+  await sleep(250); // noteActivity 已触发（ll.on message 同步）
+  const before2 = outbound.length;
+  const r2 = await post('/inject', { scene: 'deepnight', prompt: `${MARKER} 测试2` });
+  check('inject active: suppressed（聊天中不插播）', r2.status === 'suppressed' && r2.reason === 'conversation_active', JSON.stringify(r2));
+  check('inject active: 无任何发送', outbound.length === before2);
+  const r2s = await post('/inject', { scene: 'safety-resting-high-hr', safety: true, prompt: `${MARKER} safety` });
+  await sleep(400);
+  check('inject active+safety: 仍注入送达（安全级永不抑制）', r2s.status === 'delivered' && r2s.via === 'realtime', JSON.stringify(r2s));
+
+  // —— 3. 注入超时 → failed/timeout；迟到回复被丢（无双送）——
+  await sleep(900); // 等对话窗口过期（ACTIVE_WINDOW_MS=800）
+  const before3 = outbound.length;
+  const r3 = await post('/inject', { scene: 'sedentary', prompt: 'plain no marker prompt' });
+  check('inject timeout: failed/timeout', r3.status === 'failed' && r3.reason === 'timeout', JSON.stringify(r3));
+  cc.send(JSON.stringify({ action: 'send_private_msg', params: { user_id: 0, message: '迟到回复' } })); // 超时后才到
+  await sleep(350);
+  const late = outbound.slice(before3).map(JSON.parse).find((m) => textOf(m).includes('迟到回复'));
+  check('inject timeout: 迟到回复被丢（无双送）', !late, JSON.stringify(outbound.slice(before3)));
+
+  // —— 4. cc-connect 掉线 → /inject failed:no_cyx；/send 兜底文案直达 ——
+  cc.close();
+  await sleep(500); // filter 检测 close → ccAlive=false
+  const h4 = await getHealth();
+  check('cc down: health ccAlive=false', h4.ccAlive === false, JSON.stringify(h4));
+  const r4 = await post('/inject', { scene: 'deepnight', prompt: 'x' });
+  check('cc down: /inject failed/no_cyx（立即返回不干等）', r4.status === 'failed' && r4.reason === 'no_cyx', JSON.stringify(r4));
+  const before4 = outbound.length;
+  const r4s = await post('/send', { text: '兜底文案：该睡了（测试）', safety: false });
+  check('/send: delivered', r4s.status === 'delivered', JSON.stringify(r4s));
+  const fb = outbound.slice(before4).map(JSON.parse).find((m) => textOf(m).includes('兜底文案'));
+  check('/send: 兜底文案送达 ko\'i', !!fb, JSON.stringify(outbound.slice(before4)));
+
+  // —— 5. 回归：普通出站 + 镜像广播不受影响 ——
+  const mirrored = [];
+  const mws = new WebSocket(`ws://127.0.0.1:${MPORT}`);
+  mws.on('message', (d) => mirrored.push(d.toString()));
+  await sleep(250);
+  connectCC();
+  await sleep(400); // 假 cc 重连
+  // 普通出站带状态栏（真实泄露格式：两行，含 cwd）→ 走正常管线 FOOTER_RE 剥掉
+  cc.send(JSON.stringify({ action: 'send_private_msg', params: { user_id: Number(KOI_QQ), message: '普通回复[CQ:face,id=106]\n\n*deepseek-v4-flash · out 18 · in 265 cw 0 cr 71.6k · ctx 36%\nD:/Claude code/cyx-chat*' } }));
+  await sleep(400);
+  const normal = outbound.map(JSON.parse).find((m) => textOf(m).includes('普通回复'));
+  check('回归: 普通出站送达 ko\'i', !!normal, JSON.stringify(outbound));
+  check('回归: 普通出站状态栏被剥（两行格式）', !!normal && !textOf(normal).includes('deepseek-v4-flash') && !textOf(normal).includes('cyx-chat*') && !textOf(normal).includes('ctx 36'), JSON.stringify(outbound));
+  check('回归: 镜像收到出站广播', mirrored.some((m) => { try { return textOf(JSON.parse(m)).includes('普通回复'); } catch { return false; } }), JSON.stringify(mirrored));
+
+  // —— 6. 回归：array 格式出站带状态栏 → 逐 text 段剥掉，不 throw 不落 catch 裸奔 ——
+  cc.send(JSON.stringify({ action: 'send_private_msg', params: { user_id: Number(KOI_QQ), message: [
+    { type: 'text', data: { text: '数组格式回复' } },
+    { type: 'face', data: { id: 108 } },
+    { type: 'text', data: { text: '\n\n*deepseek-v4-flash · out 99 · in 200 cw 0 cr 90k · ctx 55%\nD:/Claude code/cyx-chat*' } },
+  ] } }));
+  await sleep(400);
+  const arrMsg = outbound.map(JSON.parse).find((m) => textOf(m).includes('数组格式回复'));
+  check('回归: array 出站送达 ko\'i', !!arrMsg, JSON.stringify(outbound));
+  check('回归: array 状态栏被剥（不 throw → 不裸奔）', !!arrMsg && !textOf(arrMsg).includes('deepseek-v4-flash') && !textOf(arrMsg).includes('ctx 55') && !textOf(arrMsg).includes('cyx-chat*'), JSON.stringify(outbound));
+
+  // —— 7. 思考链（💭）保留：不再被丢（issue 03 fail-open）——
+  const before7 = outbound.length;
+  cc.send(JSON.stringify({ action: 'send_private_msg', params: { user_id: Number(KOI_QQ), message: '💭 我在想他是不是又熬夜了' } }));
+  await sleep(400);
+  const think = outbound.slice(before7).map(JSON.parse).find((m) => toKoi(JSON.stringify(m)) && textOf(m).includes('我在想'));
+  check('思考链: 💭 消息未丢（送达 ko\'i）', !!think, JSON.stringify(outbound.slice(before7)));
+  check('思考链: 💭 内容保留', !!think && textOf(think).includes('💭'), textOf(think));
+
+  // —— 8. 工具调用 JSON 被剥（issue 03 硬规则，异常也保证剥）——
+  const before8 = outbound.length;
+  cc.send(JSON.stringify({ action: 'send_private_msg', params: { user_id: Number(KOI_QQ), message: '我帮你查一下\n{"command": "bash", "input": "ls -la"}\n查到了' } }));
+  await sleep(400);
+  const tool = outbound.slice(before8).map(JSON.parse).find((m) => toKoi(JSON.stringify(m)) && textOf(m).includes('查到了'));
+  check('工具JSON: 消息未丢（送达 ko\'i）', !!tool, JSON.stringify(outbound.slice(before8)));
+  check('工具JSON: command 被剥', !!tool && !textOf(tool).includes('command') && !textOf(tool).includes('ls -la'), textOf(tool));
+
+  // 收尾
+  try { mws.close(); } catch {}
+  try { cc.close(); } catch {}
+  filter.kill();
+  llWss.close();
+  await sleep(200);
+
+  console.log('\n=== 结果 ===');
+  if (failures.length === 0) { console.log('全部通过 ✓'); process.exit(0); }
+  else { console.log(`${failures.length} 项失败: ${failures.join(' | ')}`); process.exit(1); }
+}
+
+main().catch((e) => { console.error('harness 崩溃:', e); filter.kill(); process.exit(1); });
