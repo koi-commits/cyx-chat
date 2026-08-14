@@ -34,9 +34,14 @@ function resolveStickerFile(entry) {
     return entry.path ? path.join(__dirname, '..', entry.path) : null;
   }
   if (entry.packName && entry.name) {
-    return path.join(__dirname, '..', 'stickers', 'favorites', `(${entry.packName}) ${entry.name}.png`);
+    return path.join(__dirname, '..', 'stickers', 'favorites', favoritesDiskName(entry.packName, entry.name));
   }
   return entry.path ? path.join(__dirname, '..', entry.path) : null;
+}
+
+// favorites 贴纸的磁盘文件名：(packName) name.png。与出站 STICKER_ALIAS_MAP 同源，两处共用避免拼错。
+function favoritesDiskName(packName, name) {
+  return `(${packName}) ${name}.png`;
 }
 
 // 原子写 JSON：先写同目录 tmp 再 rename，进程崩溃不会留下半截文件毁掉整个库。
@@ -46,4 +51,4 @@ function atomicWriteJson(filePath, data) {
   fs.renameSync(tmp, filePath);
 }
 
-module.exports = { LIBRARY_PATH, extractStickerIds, resolveStickerFile, atomicWriteJson };
+module.exports = { LIBRARY_PATH, extractStickerIds, favoritesDiskName, resolveStickerFile, atomicWriteJson };
