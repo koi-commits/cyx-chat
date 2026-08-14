@@ -4,7 +4,7 @@
 用法: python transcribe.py <音频文件.mp3|.wav>
 输出: 转写文字到 stdout。出错输出 ERR: 开头并返回非 0。
 
-API key 来源: cyx-chat/proxy/config.json 的 dashscopeApiKey，缺失时回退 shelter/.env。
+API key 来源: env CYX_DASHSCOPE_API_KEY → cyx-chat/proxy/secrets.json → shelter/.env。
 端点: POST https://dashscope.aliyuncs.com/api/v1/services/aigc/multimodal-generation/generation
 模型: qwen3-asr-flash（实测有效；账号模型列表里的 qwen-audio-3.0-asr-flash 调用会报 format is empty）
 """
@@ -17,18 +17,21 @@ import urllib.request
 
 
 def load_key():
-    # 1) cyx-chat proxy config.json（filter.js 同款配置）
-    cfg = r"D:\Claude code\cyx-chat\proxy\config.json"
+    # 1) 环境变量优先（统一 secrets 约定）
+    if os.environ.get("CYX_DASHSCOPE_API_KEY"):
+        return os.environ["CYX_DASHSCOPE_API_KEY"]
+    # 2) cyx-chat proxy secrets.json（filter.js 同款来源）
+    sec = r"D:\Claude code\cyx-chat\proxy\secrets.json"
     try:
-        if os.path.exists(cfg):
-            with open(cfg, encoding="utf-8") as f:
+        if os.path.exists(sec):
+            with open(sec, encoding="utf-8") as f:
                 d = json.load(f)
             k = d.get("dashscopeApiKey") or ""
             if k:
                 return k
     except Exception:
         pass
-    # 2) shelter/.env 兜底
+    # 3) shelter/.env 兜底
     env = r"D:\Claude code\shelter\.env"
     try:
         with open(env, encoding="utf-8") as f:
@@ -51,7 +54,7 @@ def main():
 
     key = load_key()
     if not key:
-        print("ERR: 找不到 DashScope API key（proxy/config.json 或 shelter/.env）")
+        print("ERR: 找不到 DashScope API key（env CYX_DASHSCOPE_API_KEY / proxy/secrets.json / shelter/.env）")
         return 1
 
     ext = os.path.splitext(audio)[1].lower().lstrip(".") or "mpeg"

@@ -8,3 +8,4 @@ pids/
 .DS_Store
 Thumbs.db
 proxy/config.json
+proxy/secrets.json
