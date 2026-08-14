@@ -28,12 +28,18 @@ try {
 
 // 加载配置（DashScope API Key）
 const CONFIG_PATH = path.join(__dirname, 'config.json');
+const secrets = require('./secrets');
 let CONFIG = {};
 try {
   CONFIG = JSON.parse(fs.readFileSync(CONFIG_PATH, 'utf8'));
   console.log('[filter] config loaded');
 } catch (e) {
   console.log('[filter] config.json not found, image/sticker recognition disabled');
+}
+// DashScope key 统一从 secrets 加载器取（env 优先，其次 secrets.json）；config.json 仅作最后兜底，不再存明文 key。
+const dashscopeKey = secrets.get('dashscopeApiKey');
+if (dashscopeKey) {
+  CONFIG.dashscopeApiKey = dashscopeKey;
 }
 
 // 加载贴纸库（用于描述缓存）
