@@ -36,9 +36,10 @@ try {
 } catch (e) {
   console.log('[filter] config.json not found, image/sticker recognition disabled');
 }
-// DashScope key 从 secrets 加载器取（env 优先，其次 secrets.json）；config.json 不再存明文 key。
-if (!CONFIG.dashscopeApiKey) {
-  CONFIG.dashscopeApiKey = secrets.get('dashscopeApiKey');
+// DashScope key 统一从 secrets 加载器取（env 优先，其次 secrets.json）；config.json 仅作最后兜底，不再存明文 key。
+const dashscopeKey = secrets.get('dashscopeApiKey');
+if (dashscopeKey) {
+  CONFIG.dashscopeApiKey = dashscopeKey;
 }
 
 // 加载贴纸库（用于描述缓存）
