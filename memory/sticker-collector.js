@@ -6,11 +6,14 @@ const path = require('path');
 const https = require('https');
 const http = require('http');
 const crypto = require('crypto');
+const stickerUtil = require('../proxy/sticker-util');
 
 // === 配置 ===
 const ONEBOT_WS = 'ws://127.0.0.1:3001';
 const STICKER_DIR = path.join(__dirname, '..', 'stickers', 'from-lzt');
-const LIBRARY_FILE = path.join(__dirname, 'sticker-library.json');
+// issue 07：库文件统一走共享 LIBRARY_PATH（旧代码写成 memory/sticker-library.json，
+// 与 filter 读的 stickers/sticker-library.json 不是同一文件，收集了却从不入库）。
+const LIBRARY_FILE = stickerUtil.LIBRARY_PATH;
 const LZT_QQ = '2677900455';
 
 // === 单实例锁 ===
@@ -37,7 +40,7 @@ function loadLibrary() {
   return [];
 }
 function saveLibrary(lib) {
-  try { fs.writeFileSync(LIBRARY_FILE, JSON.stringify(lib, null, 2)); } catch (e) { /* ignore */ }
+  try { stickerUtil.atomicWriteJson(LIBRARY_FILE, lib); } catch (e) { console.error(`[collector] 写库失败: ${e.message}`); }
 }
 
 // === 下载贴纸 ===
@@ -67,10 +70,12 @@ function handleMessage(event) {
   if (String(event.user_id) !== LZT_QQ) return;
 
   for (const seg of event.message) {
-    if (seg.type !== 'market_face' || !seg.data?.url) continue;
+    // LLOneBot 入站贴纸 type 可能是 market_face 或 mface；无 url 无法下载，跳过
+    if ((seg.type !== 'market_face' && seg.type !== 'mface') || !seg.data?.url) continue;
 
     const url = seg.data.url;
     const hash = urlHash(url);
+    const ids = stickerUtil.extractStickerIds(seg);
 
     // 检查是否已收集
     const lib = loadLibrary();
@@ -92,6 +97,12 @@ function handleMessage(event) {
           hash,
           filename,
           url,
+          // 识别 key（packId:id）+ 出站名 + 磁盘路径：让 STICKER_INDEX 收录、recognizeSticker 能查到读文件
+          packId: ids.packId,
+          id: ids.emojiId,
+          packName: 'lzt',               // 来源标记（from-lzt 贴纸无官方包名）
+          name: ids.name || '贴纸',
+          path: `stickers/from-lzt/${filename}`,
           from: 'lzt',
           time: new Date().toISOString(),
           size: fs.statSync(destPath).size
