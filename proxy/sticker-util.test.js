@@ -49,6 +49,10 @@ test('extractStickerIds: 空/无 data → 全空串', () => {
   assert.deepStrictEqual(util.extractStickerIds({ type: 'mface' }), { packId: '', emojiId: '', name: '' });
 });
 
+test('favoritesDiskName: (包名) 名.png 与出站别名同源', () => {
+  assert.strictEqual(util.favoritesDiskName('猫恋', '晚安'), '(猫恋) 晚安.png');
+});
+
 test('resolveStickerFile: from-lzt 贴纸走 entry.path', () => {
   const abs = util.resolveStickerFile({ from: 'lzt', path: 'stickers/from-lzt/abc123.gif' });
   assert.strictEqual(abs, path.join(__dirname, '..', 'stickers', 'from-lzt', 'abc123.gif'));

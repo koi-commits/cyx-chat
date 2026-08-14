@@ -118,9 +118,10 @@ npm install
 |------|------|
 | `packId` / `id` | 入站识别 key（`packId:id`） |
 | `packName` / `name` | 出站别名 key（`packName-name`）+ NL 匹配 |
-| `keywords` | 文档用，NL 匹配不再依赖 |
+| `from` | 来源标记（issue 07）：`lzt` = lzt 发的贴纸（collector 入库，`packName` 恒为 `lzt`），缺省/其他 = cyx favorites |
 | `description` | Qwen-VL 缓存画面描述 |
-| `path` | ⚠️ 旧格式 `[包] 名.gif`，磁盘实际是 `(包) 名.png` |
+| `path` | 磁盘相对路径，两义（issue 07）：favorites 是旧格式 `[包] 名.gif`（已 broken，`resolveStickerFile` 忽略它按 `(包) 名.png` 重算）；lzt 是真实文件 `stickers/from-lzt/<hash>.<ext>` |
+| `keywords` | 文档用，NL 匹配不再依赖 |
 
 ## 双端独立重连 + 消息缓存
 
