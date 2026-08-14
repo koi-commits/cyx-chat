@@ -8,6 +8,7 @@ const fs = require('fs');
 const path = require('path');
 const { writePid, releasePid } = require('./distill-liveness');
 const { fetchWithTimeout } = require('./fetch-timeout');
+const { atomicWriteWithBackup, restoreLatest } = require('./index-backup');
 
 const MEMORY_DIR = "C:/Users/ko'i/.claude/projects/D--Claude-code/memory";
 const CONV_LOG = path.join(MEMORY_DIR, '时间线', 'cyx-conversation-log.md');
@@ -419,32 +420,38 @@ async function callClaudeSmall(prompt, maxTokens = 2000) {
 //  索引管理
 // ============================================================
 
+// 补齐索引必要字段（读入的旧档/备份可能缺字段），返回同一对象。
+function normalizeIndex(idx) {
+  if (!idx.entries) idx.entries = {};
+  if (!idx.keywordIndex) idx.keywordIndex = {};
+  if (!idx.entityIndex) idx.entityIndex = {};
+  if (!idx.timeline) idx.timeline = {};
+  if (!idx.saga) idx.saga = { text: '', updated: null, inProgress: false, lastConversationDate: null };
+  if (typeof idx.runCount !== 'number') idx.runCount = 0;
+  if (!idx.stats) idx.stats = { totalEntries: 0, activeEntries: 0, archivedEntries: 0, byCategory: {} };
+  return idx;
+}
+
+function emptyIndex() {
+  return normalizeIndex({ version: 1, updated: null, entries: {}, keywordIndex: {}, entityIndex: {}, timeline: {}, runCount: 0 });
+}
+
 function loadIndex() {
-  try {
+  const parse = () => {
     const raw = fs.readFileSync(INDEX_JSON, 'utf8');
-    const idx = JSON.parse(raw);
-    // 确保必要字段存在
-    if (!idx.entries) idx.entries = {};
-    if (!idx.keywordIndex) idx.keywordIndex = {};
-    if (!idx.entityIndex) idx.entityIndex = {};
-    if (!idx.timeline) idx.timeline = {};
-    if (!idx.saga) idx.saga = { text: '', updated: null, inProgress: false, lastConversationDate: null };
-    if (typeof idx.runCount !== 'number') idx.runCount = 0;
-    if (!idx.stats) idx.stats = { totalEntries: 0, activeEntries: 0, archivedEntries: 0, byCategory: {} };
-    return idx;
+    return normalizeIndex(JSON.parse(raw));
+  };
+  try {
+    return parse();
   } catch (e) {
-    // 全新初始化
-    return {
-      version: 1,
-      updated: null,
-      stats: { totalEntries: 0, activeEntries: 0, archivedEntries: 0, byCategory: {} },
-      entries: {},
-      keywordIndex: {},
-      entityIndex: {},
-      timeline: {},
-      saga: { text: '', updated: null, inProgress: false, lastConversationDate: null },
-      runCount: 0
-    };
+    // 索引缺失/损坏 → 先从最新备份恢复，避免静默失忆（issue 06）
+    if (restoreLatest(INDEX_JSON)) {
+      try {
+        console.log('[distill] memory-index.json 损坏，已从最新备份恢复。');
+        return parse();
+      } catch (e2) { /* 备份也坏 → 落到全新初始化 */ }
+    }
+    return emptyIndex();
   }
 }
 
@@ -460,10 +467,8 @@ function saveIndex(index) {
     if (e.status === 'superseded') continue;
     index.stats.byCategory[e.category] = (index.stats.byCategory[e.category] || 0) + 1;
   }
-  // 原子写入
-  const tmp = INDEX_JSON + '.tmp';
-  fs.writeFileSync(tmp, JSON.stringify(index, null, 2), 'utf8');
-  fs.renameSync(tmp, INDEX_JSON);
+  // 写前滚动备份 + 原子写（issue 06）：旧档进 .bak-1，本次提交点，写坏可从上一份恢复
+  atomicWriteWithBackup(INDEX_JSON, JSON.stringify(index, null, 2));
 }
 
 function nextEntryId(index) {
