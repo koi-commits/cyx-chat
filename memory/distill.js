@@ -6,7 +6,7 @@
 //   node distill.js --bootstrap 从 supplements 回填全部已有事实到索引
 const fs = require('fs');
 const path = require('path');
-const { DISTILL_PID_FILE } = require('./distill-liveness');
+const { writePid, releasePid } = require('./distill-liveness');
 
 const MEMORY_DIR = "C:/Users/ko'i/.claude/projects/D--Claude-code/memory";
 const CONV_LOG = path.join(MEMORY_DIR, '时间线', 'cyx-conversation-log.md');
@@ -2406,27 +2406,10 @@ ${recentLines}
   console.log(`[distill] 完成。runCount=${index.runCount}, 总条目=${Object.keys(index.entries).length}`);
 }
 
-// === 存活 PID 文件（issue 04）===
-// watch.js 用 distill.pid 判活（读 PID 文件 + tasklist 查该 PID），取代「系统里有没有 node 进程」的粗判。
-// 进程启动时写自身 PID；exit 时同步 unlink。崩溃/强杀会残留陈旧 PID 文件，但 watch.js 查该 PID 已死会判 false，无害。
-function writeDistillPid() {
-  try {
-    fs.writeFileSync(DISTILL_PID_FILE, String(process.pid), 'utf8');
-  } catch (e) {
-    console.error('[distill] 写 PID 文件失败:', e.message);
-  }
-}
-
-function releaseDistillPid() {
-  try {
-    if (fs.existsSync(DISTILL_PID_FILE)) fs.unlinkSync(DISTILL_PID_FILE);
-  } catch (e) { /* ignore */ }
-}
-
 // 模块守卫：仅 CLI 直接运行时执行 main()。require 本文件（如测试复用内部函数）不触发蒸馏/写文件/调 API。
 if (require.main === module) {
-  writeDistillPid();
-  process.on('exit', releaseDistillPid);
+  writePid();
+  process.on('exit', releasePid);
   main().catch(e => { console.error('[distill] 错误:', e.message); process.exit(1); });
 }
 // 供测试复用（纯函数，不执行 main）

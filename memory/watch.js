@@ -29,7 +29,9 @@ function acquireLock() {
 function isAlive(pid) {
   try {
     const result = execSync(`tasklist /fi "PID eq ${pid}" /fo csv /nh`, { timeout: 3000, encoding: 'utf8' });
-    return result.includes('node.exe') || result.includes(String(pid));
+    // 只看 image name 是否 node.exe——`|| result.includes(String(pid))` 会在 PID 被复用（如 node 崩溃后 PID 给了别的进程）
+    // 时误判「还活着」，违背「distill 没在跑时返回 false」。tasklist 命中时首列即 "node.exe"，无需再比对 PID 数字。
+    return result.includes('node.exe');
   } catch { return false; }
 }
 
