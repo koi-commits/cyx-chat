@@ -8,7 +8,10 @@
 const FETCH_TIMEOUT_MS = 120_000; // 2 分钟，对齐 cc-connect 侧 ANTHROPIC_TIMEOUT=120000
 
 async function fetchWithTimeout(url, options = {}, timeoutMs = FETCH_TIMEOUT_MS, fetchImpl = fetch) {
-  return fetchImpl(url, { ...options, signal: AbortSignal.timeout(timeoutMs) });
+  // 若调用方已传 signal，则与超时 signal 合并（任一 abort 即中止），而非静默覆盖丢掉外部取消。
+  const timeoutSignal = AbortSignal.timeout(timeoutMs);
+  const signal = options.signal ? AbortSignal.any([options.signal, timeoutSignal]) : timeoutSignal;
+  return fetchImpl(url, { ...options, signal });
 }
 
 module.exports = { fetchWithTimeout };

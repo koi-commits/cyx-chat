@@ -29,3 +29,19 @@ test('超时到期 abort → 拒绝（挂起不再无限等待）', async () => 
   await assert.rejects(() => fetchWithTimeout('http://x/v1/messages', {}, 25, fake), /aborted/);
   assert.ok(Date.now() - t0 < 500, `25ms 超时应按时触发，实测 ${Date.now() - t0}ms`);
 });
+
+test('调用方传入 signal 时：超时与外部 signal 合并而非覆盖', async () => {
+  // 回修（评审）——外部取消不能被静默丢掉：任一 abort 都要中止。
+  let captured = null;
+  const outer = new AbortController();
+  const fake = async (url, opts) => {
+    captured = opts.signal;
+    return { ok: true, status: 200 };
+  };
+  await fetchWithTimeout('http://x/v1/messages', { signal: outer.signal }, 100, fake);
+  assert.ok(captured instanceof AbortSignal);
+  let aborted = false;
+  captured.addEventListener('abort', () => { aborted = true; });
+  outer.abort();
+  assert.strictEqual(aborted, true);
+});
