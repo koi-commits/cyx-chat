@@ -223,6 +223,7 @@ const metrics = {
     userId0: 0,               // user_id:0 出站拦截（cyx 回复系统消息）
     internalContent: 0,       // BAD_CONTENT 内部路径/命令拦截
     mfaceUnresolvable: 0,     // 出站 mface 无法转本地贴纸丢弃
+    encodeError: 0,           // 出站构造异常（CQ 编码/贴纸注入）→ fail-closed 丢弃（评价书 P0 #3）
   },
   queue: { outboundDepthHighWater: 0, inboundDepthHighWater: 0 },
   outbound: { attempts: 0, delivered: 0, errors: 0 },
@@ -237,9 +238,9 @@ let pendingInject = null; // {active, targetUser, resolve, timer}
 // pendingReplay：卡死恢复后待回投的真实用户消息（watch.js 卡死重启 → POST /replay；cc-connect 未连时缓存这里，重连后投递）
 let pendingReplay = null; // {text, userId}
 
-// 思考链（💭）放行给 lzt 看（issue 03）；机器内部前缀丢弃。
-const DROP_PREFIXES = ['🔧', '🧾', '⚠️', '---', '📬', '⏰', '⏳'];
-// BAD_PREFIXES 含 💭：仅用于注入回复的「分析段」检测（pendingInject 等关怀段），主出站不再用它丢 💭。
+// 机器内部前缀 + 💭 思考链一律丢弃（issue 03 回滚：💭 不再放行给 lzt 看）。
+const DROP_PREFIXES = ['💭', '🔧', '🧾', '⚠️', '---', '📬', '⏰', '⏳'];
+// BAD_PREFIXES 含 💭：用于注入回复的「分析段」检测（pendingInject 等关怀段，💭 与 DROP_PREFIXES 一致）。
 const BAD_PREFIXES = ['💭', ...DROP_PREFIXES];
 // 禁止泄露到 QQ 的内容模式（日志/笔记/PowerShell命令/内部路径）
 const BAD_CONTENT = [
@@ -1404,6 +1405,20 @@ function enqueueInbound(userId, fn) {
   });
 }
 
+// 媒体识别占位/失败提示文案（cyx 视角：与 [照片]/[视频]/[贴纸] 占位 marker 同族）
+// 2026-08-15：同步拿不到描述的任务显示「识别中」占位，异步 32B 失败时补「识别失败」提示——
+// 让 cyx 有话可回，而不是对着裸 [照片] 空占位发 NO_REPLY 静默。
+const RECOGNIZING_HINT = {
+  image: '[照片：本地识别中…]',
+  sticker: '[贴纸：识别中…]',
+  video: '[视频：本地识别中…]',
+};
+const RECOGNIZE_FAIL_HINT = {
+  image: '[照片：本地识别失败，画面未解析]',
+  sticker: '[贴纸：识别失败]',
+  video: '[视频：本地识别失败，画面未解析]',
+};
+
 // 同步解析所有媒体任务（15s 总超时保护）
 // 返回 fallbackTasks — 超时/失败的任务，需要异步兜底补发
 async function resolveMediaSync(tasks, selfId, targetId) {
@@ -1412,6 +1427,7 @@ async function resolveMediaSync(tasks, selfId, targetId) {
     // 触发词标记的 _heavy 任务 → 不同步跑门卫/识别，直接异步 32B（主链路不受影响）
     if (task._heavy) {
       console.log(`[filter] task._heavy → async 32B directly (trigger word)`);
+      task._desc = RECOGNIZING_HINT[task.type];
       fallbackTasks.push({ ...task, _desc: null });
       continue;
     }
@@ -1431,6 +1447,8 @@ async function resolveMediaSync(tasks, selfId, targetId) {
     }
     if (result.needsFallback) {
       // 升级重炮标记（门卫判敏感/含糊升级）必须传给异步任务，否则 async 重跑会再次门卫死循环
+      // 同步拿不到描述（desc 为 null）→ 占位换成「识别中」，cyx 第一反应不是对空 [照片] 瞎猜
+      if (!task._desc) task._desc = RECOGNIZING_HINT[task.type];
       fallbackTasks.push({ ...task, _desc: null, _heavy: result._heavy || task._heavy });
     }
   }
@@ -1454,6 +1472,14 @@ function startAsyncFallback(task, targetId, selfId) {
       console.log(`[filter] async fallback delivered: ${result.desc.slice(0, 40)}...`);
     } else {
       visionLog(`inject SKIPPED | desc=${!!result?.desc} ccAlive=${ccAlive} ccOpen=${cc ? cc.readyState === WebSocket.OPEN : false}${result?.error ? ' err=' + result.error : ''}`);
+      // 2026-08-15：识别失败兜底——注入「识别失败」提示（lzt uid），让 cyx 回"没看清/再发一次"
+      // 而不是静默 NO_REPLY。敏感内容仍零出门（这里绝不落云端，只发本地失败提示）。
+      if (ccAlive && cc && cc.readyState === WebSocket.OPEN) {
+        const failHint = RECOGNIZE_FAIL_HINT[task.type] || '[图片：识别失败]';
+        injectAsyncMessage(failHint, targetId, selfId);
+        visionLog(`inject FAILED-fallback: ${failHint}`);
+        console.log(`[filter] async recognition failed → fallback hint injected (${task.type})`);
+      }
     }
   })();
 }
@@ -1592,8 +1618,12 @@ function processOutbound(raw, cc) {
       }
     }
     return JSON.stringify(msg);
-  } catch {
-    return raw.toString();
+  } catch (e) {
+    // 评价书 P0 #3：fail-open → fail-closed。出站消息构造（CQ 编码/贴纸注入等）抛异常时，
+    // 绝不返回 raw 原文裸奔——工具调用/状态栏/内部内容会漏到 QQ。宁可丢这一条也不泄露。
+    metrics.drops.encodeError++;
+    console.error(`[filter] 出站构造异常，fail-closed 丢弃: ${e?.message || e}`);
+    return null;
   }
 }
 
@@ -1817,7 +1847,8 @@ const injectServer = http.createServer(async (req, res) => {
           outbound: metrics.outbound,
           inject: metrics.inject,
           dropsTotal: Object.values(metrics.drops.byRule).reduce((a, b) => a + b, 0)
-            + metrics.drops.userId0 + metrics.drops.internalContent + metrics.drops.mfaceUnresolvable,
+            + metrics.drops.userId0 + metrics.drops.internalContent + metrics.drops.mfaceUnresolvable
+            + metrics.drops.encodeError,
         },
       }));
     } else {
