@@ -7,7 +7,7 @@ const net = require('net');
 const http = require('http');
 const { spawn, execSync } = require('child_process');
 const { isDistillRunning: isDistillRunningByPid } = require('./distill-liveness');
-const { qq, paths } = require('../config/identity');
+const { qq, paths, ports } = require('../config/identity');
 
 // === 单实例锁 ===
 const PID_FILE = path.join(__dirname, 'watch.pid');
@@ -836,7 +836,7 @@ function restartFilter() {
   console.log('[watch] 🔧 === 检测到 filter.js 掉线，自动重启（含 cc-connect 桥重建） ===');
 
   // 1. 杀旧 filter（:3002） + 2. 杀 cc-connect 树
-  killByPort(3002);
+  killByPort(ports.filter);
   killCCConnectTree();
 
   // 3. 拉起新 filter（复刻 start.bat：node proxy/filter.js，cwd=项目根）
@@ -851,7 +851,7 @@ function restartFilter() {
 
   // 4. 等 filter 就绪（:3002 监听）后再拉起 cc-connect，避免 cc-connect 连不上未就绪的 filter
   setTimeout(() => {
-    checkPort(3002).then(alive => {
+    checkPort(ports.filter).then(alive => {
       if (alive) {
         console.log('[watch] ✅ filter.js 已监听 :3002，拉起 cc-connect...');
         restartCCConnect();
@@ -876,7 +876,7 @@ function replayStuckMessage(content) {
   const clean = content.replace(/^\[\d{4}-\d{2}-\d{2}[^\]]*\]\s*/, '').trim(); // 剥掉 cc-connect 加的时间戳前缀
   if (!clean) return;
   try {
-    fetch('http://127.0.0.1:3003/replay', {
+    fetch(`http://127.0.0.1:${ports.inject}/replay`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ text: clean, userId: LZT_QQ }),
@@ -1122,7 +1122,7 @@ async function restartLLBot() {
   const now = new Date().toLocaleString('zh-CN', { timeZone: 'Asia/Shanghai' });
   console.log('[watch] 🔧 === 开始重启 LLBot (sign 过期) ===');
 
-  killByPort(3001);
+  killByPort(ports.llbot);
 
   await new Promise(r => setTimeout(r, 3000));
 
@@ -1144,9 +1144,9 @@ async function restartLLBot() {
 
 async function healthCheck() {
   healthCheckCount++;
-  const onebot = await checkPort(3001);
+  const onebot = await checkPort(ports.llbot);
   const webui = await checkPort(3080);
-  const filter = await checkPort(3002);
+  const filter = await checkPort(ports.filter);
   const ccconnect = checkCCConnect();
   const claudeCode = checkClaudeCode();
 

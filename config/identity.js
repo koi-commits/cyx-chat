@@ -18,6 +18,7 @@ try {
 
 const REQUIRED_QQ = ['lzt', 'cyx'];
 const REQUIRED_PATHS = ['home', 'memoryDir', 'ccSessions', 'ccConfig', 'ccConfigLock', 'claudeSettings'];
+const REQUIRED_PORTS = ['llbot', 'filter', 'inject', 'mirror'];
 
 for (const k of REQUIRED_QQ) {
   if (!identity.qq || !identity.qq[k]) {
@@ -27,6 +28,11 @@ for (const k of REQUIRED_QQ) {
 for (const k of REQUIRED_PATHS) {
   if (!identity.paths || !identity.paths[k]) {
     throw new Error(`[identity] identity.json 缺 paths.${k}`);
+  }
+}
+for (const k of REQUIRED_PORTS) {
+  if (!identity.ports || !Number.isInteger(identity.ports[k])) {
+    throw new Error(`[identity] identity.json 缺 ports.${k}`);
   }
 }
 

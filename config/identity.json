@@ -3,6 +3,12 @@
     "lzt": "2677900455",
     "cyx": "3981196346"
   },
+  "ports": {
+    "llbot": 3001,
+    "filter": 3002,
+    "inject": 3003,
+    "mirror": 3004
+  },
   "paths": {
     "home": "C:/Users/ko'i",
     "memoryDir": "C:/Users/ko'i/.claude/projects/D--Claude-code/memory",

@@ -7,10 +7,10 @@ const https = require('https');
 const http = require('http');
 const crypto = require('crypto');
 const stickerUtil = require('../proxy/sticker-util');
-const { qq } = require('../config/identity');
+const { qq, ports } = require('../config/identity');
 
 // === 配置 ===
-const ONEBOT_WS = 'ws://127.0.0.1:3001';
+const ONEBOT_WS = `ws://127.0.0.1:${ports.llbot}`;
 const STICKER_DIR = path.join(__dirname, '..', 'stickers', 'from-lzt');
 // issue 07：库文件统一走共享 LIBRARY_PATH（旧代码写成 memory/sticker-library.json，
 // 与 filter 读的 stickers/sticker-library.json 不是同一文件，收集了却从不入库）。

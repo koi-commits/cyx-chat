@@ -8,7 +8,7 @@ const https = require('https');
 const stickerUtil = require('./sticker-util');
 const os = require('os');
 const { execFile } = require('child_process');
-const { qq } = require('../config/identity');
+const { qq, ports } = require('../config/identity');
 
 // PID 文件（供 start.bat 精准杀进程，不伤及其他 node 进程）
 const PID_FILE = path.join(__dirname, 'filter.pid');
@@ -198,12 +198,12 @@ function matchStickerNL(text) {
 }
 
 // 端口可被 env 覆盖（隔离测试/半真实 harness 用；生产默认值不变）
-const UPSTREAM = process.env.FILTER_UPSTREAM || 'ws://127.0.0.1:3001';
-const LISTEN = Number(process.env.FILTER_LISTEN) || 3002;
+const UPSTREAM = process.env.FILTER_UPSTREAM || `ws://127.0.0.1:${ports.llbot}`;
+const LISTEN = Number(process.env.FILTER_LISTEN) || ports.filter;
 const RECONNECT_DELAYS = [1, 2, 4, 8, 16, 30]; // seconds, exponential backoff
 
 // === 切片 10：主动注入传输（服务侧出站 → 驱动 cyx 实时回应 → 改写送达主人）===
-const INJECT_PORT = Number(process.env.FILTER_INJECT_PORT) || 3003;
+const INJECT_PORT = Number(process.env.FILTER_INJECT_PORT) || ports.inject;
 const INJECT_REPLY_TIMEOUT_MS = Number(process.env.FILTER_INJECT_REPLY_TIMEOUT_MS) || 45_000; // 等 cyx 回复的窗口（真实 cyx 带画像上下文，deepseek 首 token 可达 30s+；20s 实测会误超时）
 const ACTIVE_WINDOW_MS = Number(process.env.FILTER_ACTIVE_WINDOW_MS) || 15 * 60_000;          // 对话活跃判定窗口
 const KOI_QQ = qq.lzt; // 主人 QQ（physio 关怀消息送达目标，来源 config/identity.json）
@@ -427,7 +427,7 @@ function getImageFromOneBot(fileId, selfId) {
   return new Promise((resolve, reject) => {
     const body = JSON.stringify({ file: fileId, self_id: selfId || qq.cyx });
     const req = http.request({
-      hostname: '127.0.0.1', port: 3001, path: '/get_image',
+      hostname: '127.0.0.1', port: ports.llbot, path: '/get_image',
       method: 'POST', timeout: 15000,
       headers: { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(body) }
     }, (res) => {
@@ -956,7 +956,7 @@ function getFileFromOneBot(fileId, selfId) {
   return new Promise((resolve, reject) => {
     const body = JSON.stringify({ file: fileId, self_id: selfId || qq.cyx });
     const req = http.request({
-      hostname: '127.0.0.1', port: 3001, path: '/get_file',
+      hostname: '127.0.0.1', port: ports.llbot, path: '/get_file',
       method: 'POST', timeout: 15000,
       headers: { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(body) }
     }, (res) => {
@@ -1613,7 +1613,7 @@ const MAX_QUEUE = 200;      // 防止内存泄漏
 const MAX_RECENT = 5;
 
 // === 调试镜像（:3004）—— shelter-gateway 被动监听 cyx 发出的真实回复 ===
-const MIRROR_PORT = Number(process.env.FILTER_MIRROR_PORT) || 3004;
+const MIRROR_PORT = Number(process.env.FILTER_MIRROR_PORT) || ports.mirror;
 let mirror = null;
 const mirrorWss = new WebSocketServer({ port: MIRROR_PORT });
 mirrorWss.on('connection', (ws) => {
