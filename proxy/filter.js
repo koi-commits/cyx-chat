@@ -5,6 +5,7 @@ const fs = require('fs');
 const path = require('path');
 const http = require('http');
 const https = require('https');
+const stickerUtil = require('./sticker-util');
 
 // PID 文件（供 start.bat 精准杀进程，不伤及其他 node 进程）
 const PID_FILE = path.join(__dirname, 'filter.pid');
@@ -37,7 +38,8 @@ try {
 }
 
 // 加载贴纸库（用于描述缓存）
-const STICKER_LIB_PATH = path.join(__dirname, '..', 'stickers', 'sticker-library.json');
+// issue 07：库路径统一走共享模块（collector 与 filter 读写同一文件）
+const STICKER_LIB_PATH = stickerUtil.LIBRARY_PATH;
 let STICKER_LIB = [];
 try {
   STICKER_LIB = JSON.parse(fs.readFileSync(STICKER_LIB_PATH, 'utf8'));
@@ -55,6 +57,7 @@ for (const s of STICKER_LIB) {
 const STICKER_ALIAS_MAP = new Map();
 const STICKER_FAV_DIR = path.join(__dirname, '..', 'stickers', 'favorites');
 for (const s of STICKER_LIB) {
+  if (s.from === 'lzt') continue; // issue 07：lzt 贴纸无 favorites 文件，不进出站别名
   if (s.packName && s.name) {
     const diskName = `(${s.packName}) ${s.name}.png`;
     const absPath = path.join(STICKER_FAV_DIR, diskName);
@@ -553,9 +556,8 @@ async function recognizeImage(task, selfId) {
 // 同步识别贴纸（15s 超时）
 async function recognizeSticker(task) {
   const { seg } = task;
-  const packId = seg.data?.emoji_package_id || seg.data?.pack_id || '';
-  const emojiId = seg.data?.emoji_id || seg.data?.id || '';
-  const key = `${packId}:${emojiId}`;
+  const ids = stickerUtil.extractStickerIds(seg);
+  const key = `${ids.packId}:${ids.emojiId}`;
 
   const libEntry = STICKER_INDEX.get(key);
   if (!libEntry) {
@@ -569,7 +571,7 @@ async function recognizeSticker(task) {
   }
 
   // 无缓存 → 读本地 GIF → Qwen-VL
-  const stickerPath = path.join(__dirname, '..', libEntry.path);
+  const stickerPath = stickerUtil.resolveStickerFile(libEntry);
   let dataUrl;
   try {
     if (!fs.existsSync(stickerPath)) {
@@ -595,7 +597,7 @@ async function recognizeSticker(task) {
   const desc = result.result;
   if (desc) {
     libEntry.description = desc;
-    try { fs.writeFileSync(STICKER_LIB_PATH, JSON.stringify(STICKER_LIB, null, 2)); } catch {}
+    try { stickerUtil.atomicWriteJson(STICKER_LIB_PATH, STICKER_LIB); } catch {}
     console.log(`[filter] sticker described: ${libEntry.packName}-${libEntry.name} → ${desc.slice(0, 40)}...`);
     return { desc: `[贴纸画面] ${libEntry.packName}-${libEntry.name}：${desc}`, error: null, timedOut: false, needsFallback: false };
   }
@@ -683,11 +685,12 @@ function sanitizeInbound(raw) {
           file: seg.data?.file || '图片',
           url: seg.data?.url || ''
         });
-      } else if (seg.type === 'market_face') {
-        const name = seg.data?.summary || '贴纸';
-        const packId = seg.data?.emoji_package_id || '';
-        const emojiId = seg.data?.emoji_id || '';
-        const key = `${packId}:${emojiId}`;
+      } else if (seg.type === 'market_face' || seg.type === 'mface') {
+        // LLOneBot 入站贴纸 type 可能是 market_face 或 mface，字段两套（emoji_package_id/emoji_id vs pack_id/id）。
+        // extractStickerIds 统一兜底提取，识别 key = packId:emojiId。
+        const ids = stickerUtil.extractStickerIds(seg);
+        const name = ids.name || '贴纸';
+        const key = `${ids.packId}:${ids.emojiId}`;
         const libEntry = STICKER_INDEX.get(key);
         if (libEntry?.description) {
           // 已有画面描述缓存 → 无需识别
@@ -696,26 +699,9 @@ function sanitizeInbound(raw) {
           // 库里有但无描述 → 需要识别
           const idx = converted.length;
           converted.push({ type: 'text', data: { text: `[贴纸:${libEntry.packName}-${libEntry.name}]` } });
-          tasks.push({ type: 'sticker', _placeholderIndex: idx, seg, packId, emojiId, name });
+          tasks.push({ type: 'sticker', _placeholderIndex: idx, seg, packId: ids.packId, emojiId: ids.emojiId, name });
         } else {
           // 未入库贴纸
-          converted.push({ type: 'text', data: { text: `[贴纸:${name}]` } });
-        }
-      } else if (seg.type === 'mface') {
-        // LLOneBot 可能用 mface 而不是 market_face 发送贴纸
-        // 字段名也可能不同：pack_id / emoji_id / summary vs emoji_package_id / emoji_id
-        const name = seg.data?.summary || '贴纸';
-        const packId = String(seg.data?.emoji_package_id || seg.data?.pack_id || '');
-        const emojiId = String(seg.data?.emoji_id || seg.data?.id || '');
-        const key = `${packId}:${emojiId}`;
-        const libEntry = STICKER_INDEX.get(key);
-        if (libEntry?.description) {
-          converted.push({ type: 'text', data: { text: `[贴纸画面] ${libEntry.packName}-${libEntry.name}：${libEntry.description}` } });
-        } else if (libEntry) {
-          const idx = converted.length;
-          converted.push({ type: 'text', data: { text: `[贴纸:${libEntry.packName}-${libEntry.name}]` } });
-          tasks.push({ type: 'sticker', _placeholderIndex: idx, seg, packId, emojiId, name });
-        } else {
           converted.push({ type: 'text', data: { text: `[贴纸:${name}]` } });
         }
       } else if (seg.type === 'face') {
