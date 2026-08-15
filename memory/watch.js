@@ -760,10 +760,20 @@ function restartCCConnect() {
     const lockFile = paths.ccConfigLock;
     try { if (fs.existsSync(lockFile)) fs.unlinkSync(lockFile); } catch (e) { /* ignore */ }
 
+    // 补 deepseek 端点 + token 环境变量（2026-08-15）：cc-connect 内部 sdk/标题生成查询只读环境变量，
+    // 而 settings.json（cc-switch 管）只管 claude.exe，故此处显式注入（与 start.bat 的 export-env.js 一致）
+    let ccEnv;
+    try {
+      const gs = JSON.parse(fs.readFileSync(paths.claudeSettings, 'utf8'));
+      ccEnv = { ...process.env };
+      if (gs.env?.ANTHROPIC_BASE_URL) ccEnv.ANTHROPIC_BASE_URL = gs.env.ANTHROPIC_BASE_URL;
+      if (gs.env?.ANTHROPIC_AUTH_TOKEN) ccEnv.ANTHROPIC_AUTH_TOKEN = gs.env.ANTHROPIC_AUTH_TOKEN;
+    } catch (e) { /* 读不到就继承现有 env，不阻塞拉起 */ }
+
     const child = spawn('D:/nodejs/node.exe', [
       'D:/nodejs/node_modules/cc-connect/run.js',
       '-config', paths.ccConfig
-    ], { detached: true, stdio: 'ignore' });
+    ], { detached: true, stdio: 'ignore', env: ccEnv || process.env });
     child.unref();
 
     setTimeout(() => {

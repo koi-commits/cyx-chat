@@ -255,11 +255,12 @@ let pendingInject = null; // {active, targetUser, resolve, timer}
 let pendingReplay = null; // {text, userId}
 
 // 机器内部前缀 + 💭 思考链一律丢弃（issue 03 回滚：💭 不再放行给 lzt 看）。
-const DROP_PREFIXES = ['💭', '🔧', '🧾', '⚠️', '---', '📬', '⏰', '⏳'];
+const DROP_PREFIXES = ['💭', '🔧', '🧾', '⚠️', '---', '📬', '⏰', '⏳', '❌'];
 // BAD_PREFIXES 含 💭：用于注入回复的「分析段」检测（pendingInject 等关怀段，💭 与 DROP_PREFIXES 一致）。
 const BAD_PREFIXES = ['💭', ...DROP_PREFIXES];
 // 禁止泄露到 QQ 的内容模式（日志/笔记/PowerShell命令/内部路径）
 const BAD_CONTENT = [
+  /\[claude-code:[^\]]*\]/,                      // claude-code 错误标签（unrecognized_model 等，2026-08-15）
   /\*\*lzt\*\*:/, /\*\*cyx\*\*:/,               // 对话日志格式
   /cyx-conversation-log\.md/,                     // 日志文件路径
   /persona-supplements\.md/,                      // 人设补充路径

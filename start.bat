@@ -90,6 +90,10 @@ timeout /t 3 /nobreak >nul
 :: 4. cc-connect（消息桥接 → Claude Code）
 echo [3/6] 启动 cc-connect...
 :: 模型由 config.toml 的 model 字段决定（当前 deepseek-v4-flash），此处不设 ANTHROPIC_MODEL
+:: 补 deepseek 端点 + token 环境变量（2026-08-15）：cc-connect 内部 sdk/标题生成查询只读环境变量，
+:: 而 settings.json（cc-switch 管）只管 claude.exe、管不到 cc-connect 进程，故从 settings.json 读出来显式注入
+for /f "delims=" %%a in ('"D:\nodejs\node.exe" scripts\export-env.js ANTHROPIC_BASE_URL') do set "ANTHROPIC_BASE_URL=%%a"
+for /f "delims=" %%a in ('"D:\nodejs\node.exe" scripts\export-env.js ANTHROPIC_AUTH_TOKEN') do set "ANTHROPIC_AUTH_TOKEN=%%a"
 start "cyx-cc" /min "D:\nodejs\cc-connect.cmd" -config "C:\Users\ko'i\.cc-connect\config.toml"
 echo        cyx-cc 已启动
 
