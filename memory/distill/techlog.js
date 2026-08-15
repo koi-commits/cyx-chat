@@ -105,10 +105,31 @@ function rebuildKeywordTOC(body) {
 // 把新操作事实写进 tech-log.md（原子写 + 重建速查表）
 function writeOpsToTechLog(blocks, today) {
   const now = new Date().toLocaleString('zh-CN', { timeZone: 'Asia/Shanghai' });
-  const newSections = buildOpsSections(blocks, today);
   const existing = loadTechLog();
-  let body = existing ? stripTechLogExisting(existing) : '';
-  body = (body ? body + '\n\n' : '') + newSections;
+  const existingBody = existing ? stripTechLogExisting(existing) : '';
+
+  // 内容级去重（五流事务收口，2026-08-15）：崩溃重放会产出相同任务节。按 "日期 · 任务" 节头
+  // 去重——同任务改天再来算一次新操作，不误杀（date+title 都匹配才跳过）。
+  const existingHeaders = new Set();
+  const headerRe = /^##\s+(\d{4}-\d{2}-\d{2})\s*·\s*(.+)$/gm;
+  let m;
+  while ((m = headerRe.exec(existingBody)) !== null) {
+    existingHeaders.add(`${m[1]} · ${m[2].trim()}`);
+  }
+  const freshBlocks = blocks.filter(b => {
+    const f = b.fields;
+    const date = (f['日期'] && f['日期'] !== '无') ? f['日期'] : today;
+    const title = f['任务'] || b.raw || '技术协作';
+    return !existingHeaders.has(`${date} · ${title}`);
+  });
+  if (freshBlocks.length === 0) {
+    console.log('[distill] 操作事实全部重复，tech-log 不变');
+    return '';
+  }
+
+  const newSections = buildOpsSections(freshBlocks, today);
+  let body = existingBody ? existingBody + '\n\n' : '';
+  body += newSections;
   const toc = rebuildKeywordTOC(body);
   const header = `# cyx 技术工作档案 (tech-log)\n\n> 宽容的地图，不是真相源。原始对话真相在 cyx-conversation-log.md。\n> 自动生成 | 最后更新: ${now}\n\n`;
   const md = header + (toc ? `## 关键词速查\n${toc}\n` : '') + body + '\n';

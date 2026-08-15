@@ -22,6 +22,18 @@ const { runBootstrap } = require('./bootstrap');
 const { parseOpsBlocks, buildOpsSections, writeOpsToTechLog } = require('./techlog');
 const { extractLangHabits, appendLangHabits } = require('./langhabits');
 
+// 内容级去重（五流事务收口，2026-08-15）：崩溃重放会重复追加 append 流。追加前把新块里
+// "已存在于现有文件"的条目行（- / • 开头，trim 后逐字匹配）过滤掉，消除重放的重复追加。
+// 只对条目行去重，小节头/关联标注（非 - 开头）保留。
+function filterDuplicateLines(existing, block) {
+  const seen = new Set((existing || '').split('\n').map(l => l.trim()).filter(l => /^[-•]\s/.test(l)));
+  return (block || '').split('\n').filter(line => {
+    const t = line.trim();
+    if (/^[-•]\s/.test(t)) return !seen.has(t);
+    return true;
+  }).join('\n');
+}
+
 // === 活动日志路径解析（v0.2，spec: docs/memory-growth-spec.md）===
 // 优先级: --log 覆盖 > --fixture > checkpoint.activeLogPath > 固定名
 // 活动日志刚换本（空且 lastRolledAt 很近）时，回读最近归档，避免提炼丢素材
@@ -186,10 +198,15 @@ ${recentLines}
     if (notes && notes.trim() && notes.trim() !== '无') {
       let supp = '';
       try { supp = fs.readFileSync(SUPPLEMENTS, 'utf8'); } catch (e) { /* 文件不存在 */ }
-      supp += `\n---\n形象改进笔记 · ${now}\n${notes}\n`;
-      fs.writeFileSync(SUPPLEMENTS + '.tmp', supp, 'utf8');
-      fs.renameSync(SUPPLEMENTS + '.tmp', SUPPLEMENTS);
-      console.log(`[distill] 改进笔记已写入 → ${SUPPLEMENTS}`);
+      const deduped = filterDuplicateLines(supp, notes);
+      if (!deduped.trim()) {
+        console.log('[distill] 改进笔记全部重复，跳过。');
+      } else {
+        supp += `\n---\n形象改进笔记 · ${now}\n${deduped}\n`;
+        fs.writeFileSync(SUPPLEMENTS + '.tmp', supp, 'utf8');
+        fs.renameSync(SUPPLEMENTS + '.tmp', SUPPLEMENTS);
+        console.log(`[distill] 改进笔记已写入 → ${SUPPLEMENTS}`);
+      }
     } else {
       console.log('[distill] 无改进笔记。');
     }
@@ -198,17 +215,22 @@ ${recentLines}
     if (facts && facts.trim() && facts.trim() !== '无新事实') {
       let supp = '';
       try { supp = fs.readFileSync(SUPPLEMENTS, 'utf8'); } catch (e) { /* 文件不存在 */ }
-      supp += `\n---\n自动提取 · ${now}\n${facts}\n`;
+      const deduped = filterDuplicateLines(supp, facts);
+      if (!deduped.trim()) {
+        console.log('[distill] 新事实全部重复，跳过。');
+      } else {
+        supp += `\n---\n自动提取 · ${now}\n${deduped}\n`;
 
-      // 自动挂关联：新事实涉及关键实体时，追加关联标注，让记忆网自动生长
-      const related = inferRelatedFiles(facts);
-      if (related.length > 0) {
-        supp += `\n> 🔗 相关记忆：${related.join(' · ')}\n`;
+        // 自动挂关联：新事实涉及关键实体时，追加关联标注，让记忆网自动生长
+        const related = inferRelatedFiles(deduped);
+        if (related.length > 0) {
+          supp += `\n> 🔗 相关记忆：${related.join(' · ')}\n`;
+        }
+
+        fs.writeFileSync(SUPPLEMENTS + '.tmp', supp, 'utf8');
+        fs.renameSync(SUPPLEMENTS + '.tmp', SUPPLEMENTS);
+        console.log(`[distill] 新事实已写入 → ${SUPPLEMENTS}${related.length > 0 ? `（关联: ${related.join(', ')}）` : ''}`);
       }
-
-      fs.writeFileSync(SUPPLEMENTS + '.tmp', supp, 'utf8');
-      fs.renameSync(SUPPLEMENTS + '.tmp', SUPPLEMENTS);
-      console.log(`[distill] 新事实已写入 → ${SUPPLEMENTS}${related.length > 0 ? `（关联: ${related.join(', ')}）` : ''}`);
     } else {
       console.log('[distill] 无新事实，跳过。');
     }

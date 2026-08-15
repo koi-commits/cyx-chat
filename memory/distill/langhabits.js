@@ -56,9 +56,19 @@ function appendLangHabits(newHabits) {
     .filter(l => /^[-•]\s/.test(l));
   if (lines.length === 0) return false;
 
-  const body = lines.join('\n');
   let existing = '';
   try { existing = fs.readFileSync(LANG_HABITS, 'utf8'); } catch (e) { /* 文件不存在 */ }
+
+  // 内容级去重（五流事务收口，2026-08-15）：库中已有的习惯行不再追加（崩溃重放会产出相同行）
+  const existingItemLines = new Set(
+    existing.split('\n').map(l => l.trim()).filter(l => /^[-•]\s/.test(l))
+  );
+  const freshLines = lines.filter(l => !existingItemLines.has(l));
+  if (freshLines.length === 0) {
+    console.log('[distill] 语言习惯全部重复，库不变');
+    return false;
+  }
+  const body = freshLines.join('\n');
 
   // 同一天已有"自动观察"节 → 并入该节末尾，避免重复建节
   const sectionRe = new RegExp(`(^|\n)## 自动观察 · ${today}\n(.*?)(\n## |\n?$)`, 's');
@@ -73,7 +83,7 @@ function appendLangHabits(newHabits) {
   const tmp = LANG_HABITS + '.tmp';
   fs.writeFileSync(tmp, out, 'utf8');
   fs.renameSync(tmp, LANG_HABITS);
-  console.log(`[distill] 语言习惯库已追加 ${lines.length} 条 → ${LANG_HABITS}${m ? '（同日合并）' : ''}`);
+  console.log(`[distill] 语言习惯库已追加 ${freshLines.length} 条 → ${LANG_HABITS}${m ? '（同日合并）' : ''}`);
   return true;
 }
 
