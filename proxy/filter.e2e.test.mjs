@@ -342,6 +342,21 @@ async function main() {
     JSON.stringify((m9c.outboundEvents || []).slice(before9c)));
   await sleep(1200); // 等 filter 首退重连回假 LLBot（llWss 仍在监听，自动恢复连接）
 
+  // 9f. 反斜杠路径消息不被吞（2026-08-16 真实事故：cyx 回复含 `女娲\output\...` 出站被静默吞、lzt 收不到；
+  // 已验证 filter 各 drop 计数（encodeError/userId0/internalContent）无对应增长 + LLBot 无 send 记录 → 嫌疑在
+  // cc-connect v1.4.1 发送侧。此处验证 filter 侧对含 `\` 路径的合法 JSON 出站能原样送达——filter 正常则根因在 cc-connect）
+  const before9f = outbound.length;
+  cc.send(JSON.stringify({
+    action: 'send_private_msg',
+    params: { user_id: 2677900455, message: '王冬儿画像卡在 女娲\\output\\王冬儿-人物画像卡.md（反斜杠路径测试）', self_id: 3981196346 },
+  }));
+  await sleep(400);
+  const bsFound = outbound.slice(before9f).map(JSON.parse).find((m) => textOf(m).includes('王冬儿画像卡'));
+  check('反斜杠路径: 含 \\ 路径的合法出站送达 LLBot', !!bsFound, JSON.stringify(outbound.slice(before9f)));
+  check('反斜杠路径: filter 改写为正向斜杠（无 \\ 残留）',
+    !!bsFound && textOf(bsFound).includes('女娲/output/王冬儿-人物画像卡.md') && !textOf(bsFound).includes('\\'),
+    bsFound ? textOf(bsFound) : '(未送达)');
+
   // 收尾
   try { mws.close(); } catch {}
   try { cc.close(); } catch {}

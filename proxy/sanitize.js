@@ -22,7 +22,12 @@ function sanitizeOutboundText(text, opts = {}) {
   if (typeof text !== 'string') return text;
   let out = text.replace(TOOL_JSON_RE, '');
   if (!opts.preserveBrackets) out = out.replace(BRACKET_RE, '');
-  return out.replace(FOOTER_RE, '').trim();
+  out = out.replace(FOOTER_RE, '').trim();
+  // 2026-08-16：Windows 反斜杠路径 → 正斜杠。cc-connect v1.4.1 遇到含 `\` 的文本会静默丢消息
+  // （cyx 回复含 `女娲\output\...` 被吞、lzt 收不到）。主防线是 cyx 出站规则（CLAUDE.md：出站禁用反斜杠路径），
+  // 这里作为纵深防御把能到 filter 的出站里的 `\` 统一改写成 `/`——QQ 对话中 `\` 只可能出现在本地路径分隔符，
+  // 语义等价替换安全（CQ 码/贴纸 file:/// 本就正斜杠，不受影响）。
+  return out.replace(/\\/g, '/');
 }
 
 // 剥整条出站 message（string 或 OneBot array）。array 逐 text 段剥 + 剥空段移除（空文本段发 QQ 会报错）。opts 透传给 sanitizeOutboundText。

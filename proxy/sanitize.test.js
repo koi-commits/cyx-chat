@@ -87,3 +87,19 @@ test('混合：状态栏 + 工具 JSON + 思考链同一条', () => {
   assert.ok(!out.includes('tool_use'), '工具 JSON 被剥');
   assert.ok(!out.includes('out 2'), '状态栏被剥');
 });
+
+test('反斜杠路径改写为正向斜杠（cc-connect v1.4.1 吞 \\ 事故，2026-08-16）', () => {
+  const out = sanitizeOutboundText('王冬儿画像卡在 女娲\\output\\王冬儿-人物画像卡.md');
+  assert.ok(!out.includes('\\'), '反斜杠不该残留');
+  assert.ok(out.includes('女娲/output/王冬儿-人物画像卡.md'), '改写成正向斜杠');
+});
+
+test('反斜杠改写对 array 出站逐段生效', () => {
+  const arr = [
+    { type: 'text', data: { text: '路径是 D:\\Claude code\\cyx-chat\\proxy' } },
+  ];
+  const out = sanitizeOutboundMessage(arr);
+  const texts = out.filter((s) => s.type === 'text').map((s) => s.data.text);
+  assert.ok(!texts.some((t) => t.includes('\\')), 'array 反斜杠不该残留');
+  assert.ok(texts.some((t) => t.includes('D:/Claude code/cyx-chat/proxy')), 'array 改写为正向斜杠');
+});
