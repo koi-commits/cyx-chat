@@ -60,6 +60,8 @@ module.exports = {
   generateReview: review.generateReview,
   writeReviewIfNeeded: review.writeReviewIfNeeded,
   writeReviewAlways: review.writeReviewAlways,
+  mutateReview: review.mutateReview,
+  commitReview: review.commitReview,
   emptyIndex: index.emptyIndex,
   normalizeIndex: index.normalizeIndex,
   classifyHeuristic: classify.classifyHeuristic,

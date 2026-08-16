@@ -386,3 +386,62 @@ test('tier4 writeReviewIfNeeded: 有候选时写文件，无候选且无事件�
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+// ── tier4 mutateReview（status 交互 / CLI 共用同一条纯内存动作层）──
+
+test('tier4 mutateReview confirm: 候选 → active + 进倒排索引 + 原文不进 revisions', () => {
+  const index = d.emptyIndex();
+  addEntry(index, { id: 'e-001', fact: '待判断短事', status: 'candidate', entity: '未归类', keywords: ['待判断'] });
+  const r = d.mutateReview(index, 'confirm', 'e-001');
+  assert.equal(r.ok, true, 'confirm 成功');
+  assert.equal(index.entries['e-001'].status, 'active', '候选晋升 active');
+  assert.ok(index.keywordIndex['待判断'].includes('e-001'), '进倒排索引（正式进 L1/L2）');
+  assert.equal((index.entries['e-001'].revisions || []).length, 0, '确认不留 revisions（无错可改）');
+});
+
+test('tier4 mutateReview confirm: 候选 supersedes 旧条目 → 旧条目正式转 superseded', () => {
+  const index = d.emptyIndex();
+  addEntry(index, { id: 'e-002', fact: '旧说法', status: 'active' });
+  addEntry(index, { id: 'e-003', fact: '新纠正', status: 'candidate', entity: '未归类', keywords: [] });
+  index.entries['e-003'].supersedes = 'e-002';
+  const r = d.mutateReview(index, 'confirm', 'e-003');
+  assert.equal(r.ok, true);
+  assert.equal(index.entries['e-002'].status, 'superseded', '旧条目转 superseded');
+  assert.equal(index.entries['e-002'].supersededBy, 'e-003', 'supersededBy 指向新条目');
+});
+
+test('tier4 mutateReview reject: 候选 → rejected + 原文进 revisions + 退出倒排索引', () => {
+  const index = d.emptyIndex();
+  addEntry(index, { id: 'e-004', fact: '错误记忆', status: 'candidate', entity: '未归类', keywords: ['错误'] });
+  const r = d.mutateReview(index, 'reject', 'e-004');
+  assert.equal(r.ok, true);
+  assert.equal(index.entries['e-004'].status, 'rejected', '候选转 rejected');
+  assert.equal(index.entries['e-004'].revisions[0].fact, '错误记忆', '原文保留在 revisions（绝不截断真相）');
+  assert.ok(!index.keywordIndex['错误'] || !index.keywordIndex['错误'].includes('e-004'), '拒绝 → 退出倒排索引，不再进 L1/L2');
+});
+
+test('tier4 mutateReview replace: 旧事实进 revisions + 新文本生效 + revisions 保留最近 10 版', () => {
+  const index = d.emptyIndex();
+  addEntry(index, { id: 'e-005', fact: '旧文本', status: 'candidate', entity: '未归类', keywords: [] });
+  index.entries['e-005'].revisions = Array.from({ length: 12 }, (_, i) => ({ fact: `v${i}` }));
+  const r = d.mutateReview(index, 'replace', 'e-005', '新文本（带空格的内容）');
+  assert.equal(r.ok, true);
+  assert.equal(index.entries['e-005'].status, 'active', 'replace 后转 active');
+  assert.equal(index.entries['e-005'].fact, '新文本（带空格的内容）', '新文本生效');
+  assert.equal(index.entries['e-005'].revisions.length, 10, '保留最近 10 版（13 条截到 10）');
+  assert.equal(index.entries['e-005'].revisions[9].fact, '旧文本', '最后一条是本次写入的旧文本');
+});
+
+test('tier4 mutateReview noop/未知: 已是目标态不重复改；找不到/未知动作返回 ok:false', () => {
+  const index = d.emptyIndex();
+  addEntry(index, { id: 'e-006', fact: '已经是 active', status: 'active' });
+  addEntry(index, { id: 'e-007', fact: '已经 rejected', status: 'rejected' });
+  const c1 = d.mutateReview(index, 'confirm', 'e-006');
+  assert.equal(c1.ok, false); assert.equal(c1.noop, true, 'active 再 confirm → noop');
+  const r1 = d.mutateReview(index, 'reject', 'e-007');
+  assert.equal(r1.ok, false); assert.equal(r1.noop, true, 'rejected 再 reject → noop');
+  const nf = d.mutateReview(index, 'confirm', 'e-999');
+  assert.equal(nf.ok, false); assert.equal(nf.noop, undefined, '找不到 → 错误');
+  const unk = d.mutateReview(index, 'nuke', 'e-006');
+  assert.equal(unk.ok, false, '未知动作 → 错误');
+});

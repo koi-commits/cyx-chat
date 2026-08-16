@@ -112,6 +112,69 @@ function writeReviewAlways(index, reviewPath = MEMORY_REVIEW) {
   fs.renameSync(tmp, reviewPath);
 }
 
+// 纯内存审阅动作（不落盘）。返回 { ok, msg, noop }——noop=true 表示"无需处理"（已是目标态）。
+// CLI（runReviewCommand）、status 交互、单测共用这一层，保证所有入口行为一致。
+function mutateReview(index, action, id, replaceText) {
+  const entry = index.entries[id];
+  if (!entry) return { ok: false, msg: `找不到条目 ${id}` };
+
+  if (action === 'confirm') {
+    if (entry.status === 'active') return { ok: false, noop: true, msg: `${id} 已是 active，无需确认` };
+    entry.status = 'active';
+    entry.updated = new Date().toISOString();
+    // 候选若曾 supersedes 旧条目 → 旧条目正式转 superseded（原文保留，归档）
+    let note = '';
+    if (entry.supersedes && index.entries[entry.supersedes]) {
+      const old = index.entries[entry.supersedes];
+      if (old.status !== 'superseded') {
+        old.status = 'superseded';
+        old.supersededBy = id;
+        old.updated = new Date().toISOString();
+        note = `（${entry.supersedes} 正式标记 superseded）`;
+      }
+    }
+    updateInvertedIndexes(index, id, entry); // 晋升进倒排索引（正式进 L1/L2 检索面）
+    return { ok: true, msg: `confirm ${id}${note}` };
+  }
+
+  if (action === 'reject') {
+    if (entry.status === 'rejected') return { ok: false, noop: true, msg: `${id} 已是 rejected` };
+    // 绝不截断真相：原文保留在 revisions，只改 status
+    entry.revisions = entry.revisions || [];
+    entry.revisions.push({ fact: entry.fact, date: todayCN(), reason: 'cli-reject', source: entry.sources && entry.sources[0] });
+    entry.revisions = entry.revisions.slice(-10);
+    entry.status = 'rejected';
+    entry.updated = new Date().toISOString();
+    removeFromInvertedIndexes(index, id, entry); // 拒绝 → 退出倒排索引，不再进 L1/L2
+    return { ok: true, msg: `reject ${id}` };
+  }
+
+  if (action === 'replace') {
+    entry.revisions = entry.revisions || [];
+    entry.revisions.push({ fact: entry.fact, date: todayCN(), reason: 'cli-replace', source: entry.sources && entry.sources[0] });
+    entry.revisions = entry.revisions.slice(-10); // 保留最近 10 版（真相不删）
+    entry.fact = replaceText.slice(0, 80);
+    entry.status = 'active';
+    entry.updated = new Date().toISOString();
+    updateInvertedIndexes(index, id, entry);
+    return { ok: true, msg: `replace ${id}` };
+  }
+
+  return { ok: false, msg: `未知动作 ${action}` };
+}
+
+// 执行审阅动作并落盘（CLI 与 status 交互共用同一条写路径）。
+// index.json 是唯一提交点——同样走 saveIndex（滚动备份 + 原子写）+ 重建派生（index.md / memory-now.md / review.md）。
+function commitReview(index, action, id, replaceText) {
+  const r = mutateReview(index, action, id, replaceText);
+  if (!r.ok) return r;
+  saveIndex(index);
+  writeMarkdown(index);
+  writeMemoryNow(index);
+  writeReviewAlways(index);
+  return { ok: true, msg: `[review] ${r.msg} → memory-index.json / index.md / memory-now.md / memory-review.md 已重建` };
+}
+
 // 硬规则红线：审阅命令绝不接受 --fixture（只操作真实索引；彩排路径走的是沙箱，语义冲突）
 // 也拒绝在 --dry 下写盘（预览则打印结果）。
 async function runReviewCommand() {
@@ -150,67 +213,19 @@ async function runReviewCommand() {
 
   const index = loadIndex();
   const id = confirmId || rejectId || replaceId;
-  const entry = index.entries[id];
-  if (!entry) {
-    console.error(`[review] 找不到条目 ${id}`);
-    process.exit(1);
-  }
-
-  let action = '';
-  if (confirmId) {
-    action = 'confirm';
-    if (entry.status === 'active') {
-      console.log(`[review] ${id} 已是 active，无需确认`);
-      return;
-    }
-    entry.status = 'active';
-    entry.updated = new Date().toISOString();
-    // 候选若曾 supersedes 旧条目 → 旧条目正式转 superseded（原文保留，归档）
-    if (entry.supersedes && index.entries[entry.supersedes]) {
-      const old = index.entries[entry.supersedes];
-      if (old.status !== 'superseded') {
-        old.status = 'superseded';
-        old.supersededBy = id;
-        old.updated = new Date().toISOString();
-        console.log(`[review] ${id} 确认 → ${entry.supersedes} 正式标记 superseded`);
-      }
-    }
-    updateInvertedIndexes(index, id, entry); // 晋升进倒排索引（正式进 L1/L2 检索面）
-  } else if (rejectId) {
-    action = 'reject';
-    if (entry.status === 'rejected') {
-      console.log(`[review] ${id} 已是 rejected`);
-      return;
-    }
-    // 绝不截断真相：原文保留在 revisions，只改 status
-    entry.revisions = entry.revisions || [];
-    entry.revisions.push({ fact: entry.fact, date: todayCN(), reason: 'cli-reject', source: entry.sources && entry.sources[0] });
-    entry.revisions = entry.revisions.slice(-10);
-    entry.status = 'rejected';
-    entry.updated = new Date().toISOString();
-    removeFromInvertedIndexes(index, id, entry); // 拒绝 → 退出倒排索引，不再进 L1/L2
-  } else {
-    action = 'replace';
-    entry.revisions = entry.revisions || [];
-    entry.revisions.push({ fact: entry.fact, date: todayCN(), reason: 'cli-replace', source: entry.sources && entry.sources[0] });
-    entry.revisions = entry.revisions.slice(-10); // 保留最近 10 版（真相不删）
-    entry.fact = replaceText.slice(0, 80);
-    entry.status = 'active';
-    entry.updated = new Date().toISOString();
-    updateInvertedIndexes(index, id, entry);
-  }
+  const action = confirmId ? 'confirm' : rejectId ? 'reject' : 'replace';
 
   if (PREVIEW) {
-    console.log(`[review] [预览] ${action} ${id} 将执行（不写入）：新 fact = "${entry.fact}"`);
+    const r = mutateReview(index, action, id, replaceText);
+    if (!r.ok) { console.error(`[review] ${r.msg}`); process.exit(r.noop ? 0 : 1); }
+    console.log(`[review] [预览] ${action} ${id} 将执行（不写入）：新 fact = "${index.entries[id].fact}"`);
     return;
   }
 
   // 审阅命令也是写提交点：滚动备份 → save → 重建派生（index.md / memory-now.md / review.md）
-  saveIndex(index);
-  writeMarkdown(index);
-  writeMemoryNow(index);
-  writeReviewAlways(index);
-  console.log(`[review] ${action} ${id} 完成 → memory-index.json / index.md / memory-now.md / memory-review.md 已重建`);
+  const r = commitReview(index, action, id, replaceText);
+  if (!r.ok) { console.error(`[review] ${r.msg}`); process.exit(r.noop ? 0 : 1); }
+  console.log(r.msg);
 }
 
-module.exports = { pendingCandidates, generateReview, writeReviewIfNeeded, writeReviewAlways, runReviewCommand };
+module.exports = { pendingCandidates, generateReview, writeReviewIfNeeded, writeReviewAlways, mutateReview, commitReview, runReviewCommand };

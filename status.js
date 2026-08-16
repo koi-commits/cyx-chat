@@ -6,11 +6,13 @@
 //
 // 设计约束（docs/cyx-hardening-plan.md 步骤 3）:
 //   - 全部探测只读：TCP 端口 / HTTP 健康端点 / 读 checkpoint 与日志尾部。
-//   - 不启动、不杀、不写任何东西；零 npm 依赖（只用 Node 内置模块）。
+//   - 不启动、不杀；零 npm 依赖（只用 Node 内置模块）。
 //   - 任何单一探测失败都降级为「未知/离线」，绝不抛错中断。
+//   - 唯一写路径：记忆审批交互（2026-08-16 并入口）——仅当探测到候选且你确认后，
+//     status 才调用 distill commitReview 写 index.json（滚动备份 + 原子写，与 CLI 同一条路径）。
 //
 // 目的：一条命令 30 秒内回答「哪个组件坏了」——QQ、filter、模型会话、
-// 记忆进程还是生理侧车。
+// 记忆进程还是生理侧车；记忆审批也在同一屏直接处理。
 
 const http = require('http');
 const net = require('net');
@@ -31,6 +33,13 @@ const PID_FILES = {
 };
 const NOW = new Date();
 const JSON_OUT = process.argv.includes('--json');
+
+// 记忆纠错层（tier 1+2）：status 只读探测候选数；交互审批时按需加载 distill 写路径。
+// distill 加载失败只影响"交互处理"，不影响只读探测（probeReview 直接读 index.json）。
+// 加载聚合入口 memory/distill.js（模块守卫不触发 main），拿到 loadIndex/pendingCandidates/commitReview。
+const MEMORY_INDEX = "C:/Users/ko'i/.claude/projects/D--Claude-code/memory/我们的记忆/memory-index.json";
+let distill = null;
+try { distill = require('./memory/distill.js'); } catch (e) { distill = null; }
 
 // === 基础工具 ===
 
@@ -203,6 +212,31 @@ function probeSticker() {
   return { alive: pidAlive(PID_FILES.sticker) };
 }
 
+function probeReview() {
+  // 只读探测：直接读 index.json 数候选（不依赖 distill 模块，探测永不因 distill 损坏而中断）
+  try {
+    const raw = JSON.parse(fs.readFileSync(MEMORY_INDEX, 'utf8'));
+    const entries = Object.entries(raw.entries || {});
+    const cands = entries
+      .map(([id, e]) => ({ id, ...e }))
+      .filter(e => e.status === 'candidate' && !e.consolidatedInto)
+      .sort((a, b) => (b.date || '').localeCompare(a.date || ''))
+      .map(e => ({
+        id: e.id, date: e.date || '?', entity: e.entity || '未归类',
+        fact: (e.fact || '').slice(0, 60),
+        confidence: e.confidence == null ? null : Math.round(e.confidence * 100) + '%',
+        source: (e.sources && e.sources[0] && e.sources[0].log) || (e.source && e.source.ref) || '?',
+      }));
+    return {
+      available: true, candidates: cands.length,
+      rejected: entries.filter(([, e]) => e.status === 'rejected').length,
+      pending: cands,
+    };
+  } catch (e) {
+    return { available: true, candidates: null, rejected: null, pending: [], error: e.message };
+  }
+}
+
 async function probePhysio() {
   const health = await fetchJSON('http://127.0.0.1:8090/health');
   const now = await fetchJSON('http://127.0.0.1:8090/now');
@@ -256,8 +290,9 @@ async function collect() {
   const session = probeSession();
   const watch = probeWatch();
   const sticker = probeSticker();
+  const review = probeReview();
   const errors = probeErrors();
-  return { ts: NOW.toISOString(), llbot, filter, session, watch, sticker, physio, errors };
+  return { ts: NOW.toISOString(), llbot, filter, session, watch, sticker, review, physio, errors };
 }
 
 function fmtSession(ccAlive, s) {
@@ -304,8 +339,14 @@ function fmtPhysio(p) {
   return t;
 }
 
+function fmtReview(r) {
+  if (!r || r.candidates == null) return '❓ 索引读不到';
+  if (r.candidates > 0) return `⏳ ${r.candidates} 条待审批 · 回车可处理`;
+  return '✅ 无待审批';
+}
+
 function buildRows(data) {
-  const { llbot, filter, session, watch, sticker, physio } = data;
+  const { llbot, filter, session, watch, sticker, review, physio } = data;
   const rows = [
     { name: 'LLBot', ok: llbot.up, text: fmtLLBot(llbot) },
     { name: 'filter', ok: filter.reachable && filter.ccAlive, text: filter.reachable
@@ -314,6 +355,7 @@ function buildRows(data) {
         : '❌ :3003 不通' },
     { name: 'cyx 会话', ok: filter.ccAlive, text: fmtSession(filter.ccAlive, session) },
     { name: 'memory', ok: watch.alive, text: fmtWatch(watch) },
+    { name: '记忆审批', ok: true, text: fmtReview(review) },
     { name: 'sticker', ok: sticker.alive, text: sticker.alive ? '✅ 在线' : '❌ 不在' },
     { name: 'physio', ok: physio.ok ?? false, text: fmtPhysio(physio) },
   ];
@@ -326,6 +368,91 @@ function fmtErrors(e) {
   if (e.pipeline) parts.push(`管道: ${e.pipeline}`);
   if (e.physio) parts.push(`physio: ${e.physio}`);
   return parts.length ? parts : ['无'];
+}
+
+// 逐行读取器：TTY 与管道输入都可靠。readline.question 在管道 stdin 下只读第一行就退
+//（pipe EOF 后后续 question 永不回调），这里手动按 \n 切行缓冲，EOF 后未消费的排队行仍可继续取——
+// 脚本 E2E（printf 'y\n2\n' | node status.js）也能跑通完整交互循环。
+function createLineReader(stream) {
+  let buffer = '';
+  const queue = [];
+  const waiters = [];
+  let ended = false;
+  stream.setEncoding('utf8');
+  stream.on('data', (chunk) => {
+    buffer += chunk;
+    let nl;
+    while ((nl = buffer.indexOf('\n')) >= 0) {
+      const line = buffer.slice(0, nl).replace(/\r$/, '');
+      buffer = buffer.slice(nl + 1);
+      if (waiters.length) waiters.shift()(line);
+      else queue.push(line);
+    }
+  });
+  stream.on('end', () => { ended = true; while (waiters.length) waiters.shift()(null); });
+  stream.on('error', () => { ended = true; while (waiters.length) waiters.shift()(null); });
+  return {
+    ask(q) {
+      process.stdout.write(q);
+      return new Promise((resolve) => {
+        if (queue.length) resolve(queue.shift());
+        else if (ended) resolve(null);
+        else waiters.push(resolve);
+      });
+    },
+    close() {
+      stream.removeAllListeners('data');
+      stream.removeAllListeners('end');
+      stream.removeAllListeners('error');
+      try { stream.pause(); } catch {}
+    },
+  };
+}
+
+// 交互审批（步骤 4 tier1+2）：status 里看到候选 → 当场 1/2/3 处理完，不用记第二个命令。
+// 默认只在 TTY 下进入（--json / 管道输入不阻塞）；CYX_STATUS_FORCE_REVIEW=1 强制进入（自动化测试用）。
+// 写路径与 CLI 完全一致（commitReview）。
+async function promptReview(review) {
+  if (!distill) {
+    console.log('\n  ⚠️ distill 模块加载失败，无法交互处理——可手动跑 CLI：node memory/distill.js --confirm <id>');
+    return;
+  }
+  const rl = createLineReader(process.stdin);
+
+  console.log('');
+  console.log(`  ⏳ 记忆审批：${review.candidates} 条待处理`);
+  const ans = (await rl.ask('  立即处理？[y/N] ')) || '';
+  if (!/^y/i.test(ans.trim())) {
+    console.log('  已跳过。下次直接跑 `node status.js` 即可处理。');
+    rl.close();
+    return;
+  }
+
+  const index = distill.loadIndex();
+  const list = distill.pendingCandidates(index);
+  let processed = 0;
+  for (let k = 0; k < list.length; k++) {
+    const c = list[k];
+    console.log('');
+    console.log(`  [${k + 1}/${list.length}] ${c.entity || '未归类'}：${c.fact}`);
+    console.log(`      置信度 ${c.confidence == null ? '?' : Math.round(c.confidence * 100) + '%'} · 来源 ${(c.sources && c.sources[0] && c.sources[0].log) || '?'}`);
+    const choice = (await rl.ask('      1) 确认  2) 拒绝  3) 替换  回车=跳过 > ')) || '';
+    const t = choice.trim();
+    let result = null;
+    if (t === '1') result = distill.commitReview(index, 'confirm', c.id);
+    else if (t === '2') result = distill.commitReview(index, 'reject', c.id);
+    else if (t === '3') {
+      const text = (await rl.ask('      新文本（≤80字）: ')) || '';
+      if (text.trim()) result = distill.commitReview(index, 'replace', c.id, text.trim());
+      else { console.log('      空文本，跳过'); continue; }
+    } else { console.log('      跳过'); continue; }
+    if (result && result.ok) { processed++; console.log(`      ✅ ${result.msg}`); }
+    else if (result) console.log(`      ⚠️ ${result.msg}`);
+  }
+  const remaining = distill.pendingCandidates(index).length;
+  console.log('');
+  console.log(processed ? `  ✅ 处理 ${processed} 条，剩余 ${remaining} 条待审批` : '  未做任何修改（全部跳过）');
+  rl.close();
 }
 
 function printTable(data) {
@@ -353,9 +480,13 @@ function printJSON(data) {
   process.stdout.write(JSON.stringify(data, null, 2) + '\n');
 }
 
-collect().then((data) => {
-  if (JSON_OUT) printJSON(data);
-  else printTable(data);
+collect().then(async (data) => {
+  if (JSON_OUT) { printJSON(data); return; }
+  printTable(data);
+  // 交互审批仅在真实终端进入；CYX_STATUS_FORCE_REVIEW=1 供管道/自动化测试强制进入
+  if (data.review && data.review.candidates > 0 && (process.stdin.isTTY || process.env.CYX_STATUS_FORCE_REVIEW === '1')) {
+    await promptReview(data.review);
+  }
 }).catch((e) => {
   console.error('status 采集失败:', e.message);
   process.exit(1);
