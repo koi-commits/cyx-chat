@@ -96,6 +96,9 @@ ${fragText}
             date: latestDate,
             keywords: allKeywords.slice(0, 10),
             source: { type: 'consolidated', ref: ids.join(',') },
+            sources: [{ log: null, exchangeId: null, excerptHash: null }], // tier 1+2 字段（碎片来源见 source.ref）
+            revisions: [],
+            confidence: null,
             status: 'active',
             supersedes: null,
             supersededBy: null,

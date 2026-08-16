@@ -21,6 +21,7 @@ const { personaHealthCheckIfDue } = require('./persona-check');
 const { runBootstrap } = require('./bootstrap');
 const { parseOpsBlocks, buildOpsSections, writeOpsToTechLog } = require('./techlog');
 const { extractLangHabits, appendLangHabits } = require('./langhabits');
+const { writeReviewIfNeeded, runReviewCommand } = require('./review');
 
 // 内容级去重（五流事务收口，2026-08-15）：崩溃重放会重复追加 append 流。追加前把新块里
 // "已存在于现有文件"的条目行（- / • 开头，trim 后逐字匹配）过滤掉，消除重放的重复追加。
@@ -73,6 +74,13 @@ function resolveLogPath() {
 }
 
 async function main() {
+  // 记忆纠错层 CLI（tier 1+2）：--confirm / --reject / --replace 只走 CLI，绝不进 QQ 管道。
+  // watch.js spawn distill 只传 --force，永不传这些标志——审阅命令不可能被对话触发（硬规则）。
+  if (process.argv.includes('--confirm') || process.argv.includes('--reject') || process.argv.includes('--replace')) {
+    await runReviewCommand();
+    return;
+  }
+
   // --bootstrap 模式
   if (BOOTSTRAP) {
     await runBootstrap();
@@ -320,10 +328,18 @@ ${recentLines}
   console.log('[distill] 加载索引...');
   const index = loadIndex();
 
-  const accepted = await deduplicateAndMerge(index, classifiedFacts);
-  console.log(`[distill] 新条目: ${accepted.length}/${classifiedFacts.length}`);
+  // tier 1+2：带来源（log 文件名）去重；返回 { accepted, promoted, superseded }
+  const result = await deduplicateAndMerge(index, classifiedFacts, { log: path.basename(logPath) });
+  const accepted = result.accepted;
+  console.log(`[distill] 新条目: ${accepted.length}/${classifiedFacts.length}（候选 ${accepted.filter(e => e.status === 'candidate').length} · 自动晋升 ${result.promoted.length} · 冲突替代 ${result.superseded.length}）`);
 
-  if (accepted.length === 0) {
+  // 记忆审阅页：仅当"有候选 或 本次有晋升/冲突"时更新 memory-review.md（绝不把审阅命令暴露给 QQ 管道）
+  writeReviewIfNeeded(index, {
+    promoted: result.promoted,
+    superseded: result.superseded
+  });
+
+  if (accepted.length === 0 && result.promoted.length === 0) {
     console.log('[distill] 所有事实均为重复，跳过后续步骤');
     return;
   }

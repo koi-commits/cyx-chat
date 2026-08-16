@@ -22,6 +22,7 @@ const PERSONA = path.join(MEMORY_DIR, '我们的记忆', 'cyx-persona.md');
 const LZT_PERSONA = path.join(MEMORY_DIR, '我们的记忆', 'lzt-persona.md');
 const MEMORY_NOW = path.join(MEMORY_DIR, '我们的记忆', 'memory-now.md');
 const PERSONA_PROPOSALS = path.join(MEMORY_DIR, '我们的记忆', 'persona-update-proposals.md');
+const MEMORY_REVIEW = path.join(MEMORY_DIR, '我们的记忆', 'memory-review.md'); // 记忆纠错层审阅页（仅候选/冲突时写）
 
 // === CLI 覆盖参数（--log / --fixture / --tech-log / --lang-habits）===
 const LOG_OVERRIDE = (() => {
@@ -77,6 +78,22 @@ const SAGA_MIN_COVERED = 3;        // 覆盖下限
 const HEALTH_CHECK_INTERVAL_DAYS = 7;
 const HEALTH_WINDOW_DAYS = 30;
 const HEALTH_MIN_FREQ = 2;
+
+// === 记忆纠错层（tier 1+2，2026-08-16，cyx-hardening-plan 步骤 4）===
+// 强烈表达 → 自动晋升（"重复出现 / 强烈表达"自动晋升规则的一半；另一半是 dedupe 的重复出现晋升）
+const STRONG_ASSERTION_WORDS = [
+  '约定', '承诺', '答应', '决定', '确定', '必须', '确认',
+  '再也不会', '永远', '告白', '表白', '分手', '复合', '结婚',
+  '确立', '成为恋人'
+];
+
+// 已知实体 → 置信度加分（审阅展示用，不直接决定候选）
+const KNOWN_ENTITIES = ['cyx', 'lzt', 'cyx↔lzt', 'Sakura', '绘梨衣', '余璟瑶', '李政泰', '廖章涛', '妈妈', '爸爸'];
+
+// 候选判定阈值：只有风险信号才标 candidate，否则默认 active（自动晋升，不逐条人工预审）
+const CANDIDATE_SHORT_FACT = 16;      // 实体未归类 + 事实短于此字数 → 需要人判断
+const CANDIDATE_AMBIGUOUS_MIN = 0.45; // 与现有 active 相似度落在此区间、既非清断重复(>0.6)也非清断矛盾 → 需要人判断
+const CANDIDATE_AMBIGUOUS_MAX = 0.6;
 
 // === 关系重大事件关键词（触发即时 saga 更新）===
 const RELATIONSHIP_KEYWORDS = [
@@ -139,7 +156,7 @@ function todayCN(offsetDays = 0) {
 
 module.exports = {
   ROOT, MEMORY_DIR, CONV_LOG, CHECKPOINT, SUPPLEMENTS, INDEX_JSON, INDEX_MD,
-  ARCHIVE_JSON, PERSONA, LZT_PERSONA, MEMORY_NOW, PERSONA_PROPOSALS,
+  ARCHIVE_JSON, PERSONA, LZT_PERSONA, MEMORY_NOW, PERSONA_PROPOSALS, MEMORY_REVIEW,
   LOG_OVERRIDE, FIXTURE, TECH_LOG_OVERRIDE, LANG_HABITS_OVERRIDE,
   DRY, FORCE, BOOTSTRAP, MIGRATE, PREVIEW, TECH_LOG, LANG_HABITS,
   MEMORY_NOW_HOT_DAYS, MEMORY_NOW_HOT_CAP, MEMORY_NOW_THREAD_KEYWORDS,
@@ -147,6 +164,8 @@ module.exports = {
   SAGA_MAX_GAP_DAYS, SAGA_COLD_START_HOURS, SAGA_EVENT_THRESHOLD, IN_PROGRESS_HOURS,
   SAGA_MAX_INPUT_EVENTS, SAGA_MIN_OUTPUT_LEN, SAGA_COVER_SHARED, SAGA_MIN_COVERED,
   HEALTH_CHECK_INTERVAL_DAYS, HEALTH_WINDOW_DAYS, HEALTH_MIN_FREQ,
+  STRONG_ASSERTION_WORDS, KNOWN_ENTITIES, CANDIDATE_SHORT_FACT,
+  CANDIDATE_AMBIGUOUS_MIN, CANDIDATE_AMBIGUOUS_MAX,
   RELATIONSHIP_KEYWORDS, CANON_ENTITY_MAP, COUPLE_KEYWORDS, MILESTONE_KEYWORDS,
   CANON_AGREEMENT_NOUNS, CANON_COMPOUND_TOPICS, AGREEMENT_CHANGE_WORDS,
   PURE_RESTATE_MAX_LEN, AGREEMENT_NOUN_ALIAS, CONTENT_ANCHORS, PROPER_NOUN_ANCHORS,

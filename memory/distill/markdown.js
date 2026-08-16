@@ -21,6 +21,12 @@ function generateMarkdown(index) {
 
 `;
 
+  // 记忆纠错层（tier 1+2）：候选本体不进 L1/L2 上下文，但给管理员一个指针（cyx 不读，人是审阅者）
+  const liveCandidates = Object.values(index.entries).filter(e => e.status === 'candidate' && !e.consolidatedInto).length;
+  if (liveCandidates > 0) {
+    md += `> ⏳ 待确认候选 ${liveCandidates} 条 → 见 \`我们的记忆/memory-review.md\`（确认/拒绝只走 CLI，不干扰 cyx 会话）\n\n`;
+  }
+
   // === 关键词速查 ===
   const allKeywords = new Set();
   const activeEntries = Object.values(index.entries).filter(e => e.status === 'active');

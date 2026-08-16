@@ -5,6 +5,15 @@ const fs = require('fs');
 const { INDEX_JSON, ARCHIVE_JSON, PREVIEW, todayCN } = require('./constants');
 const { atomicWriteWithBackup, readLatestBackup } = require('../index-backup');
 
+// 记忆纠错层（tier 1+2）：单条目读时兜底——存量条目向后兼容（默认空 sources/revisions，confidence 记 null）
+function normalizeEntry(entry) {
+  if (!entry) return entry;
+  if (!Array.isArray(entry.sources)) entry.sources = [];
+  if (!Array.isArray(entry.revisions)) entry.revisions = [];
+  if (entry.confidence === undefined) entry.confidence = null;
+  return entry;
+}
+
 function normalizeIndex(idx) {
   if (!idx.entries) idx.entries = {};
   if (!idx.keywordIndex) idx.keywordIndex = {};
@@ -12,7 +21,8 @@ function normalizeIndex(idx) {
   if (!idx.timeline) idx.timeline = {};
   if (!idx.saga) idx.saga = { text: '', updated: null, inProgress: false, lastConversationDate: null };
   if (typeof idx.runCount !== 'number') idx.runCount = 0;
-  if (!idx.stats) idx.stats = { totalEntries: 0, activeEntries: 0, archivedEntries: 0, byCategory: {} };
+  if (!idx.stats) idx.stats = { totalEntries: 0, activeEntries: 0, archivedEntries: 0, candidates: 0, byCategory: {} };
+  for (const e of Object.values(idx.entries)) normalizeEntry(e);
   return idx;
 }
 
@@ -66,12 +76,20 @@ function saveArchive(archive, archivePath = ARCHIVE_JSON) {
   fs.renameSync(tmp, archivePath);
 }
 
-// 把非 active 条目迁到归档分片。返回归档分片条目总数。
+// 记忆纠错层（tier 1+2）：只把"冷状态"迁走——superseded/merged/archived + 已合并碎片。
+// candidate/rejected 留在主索引（candidate 供审阅/CLI，rejected 供追溯），都绝不进 L1/L2 上下文（那些渲染层按 active 过滤）。
+function isColdStatus(entry) {
+  if (entry.consolidatedInto) return true;
+  if (!entry.status) return false; // 无 status 的遗留条目留在主索引，不误迁
+  return entry.status === 'superseded' || entry.status === 'merged' || entry.status === 'archived';
+}
+
+// 把冷状态条目迁到归档分片。返回归档分片条目总数。
 function splitArchive(index, archivePath = ARCHIVE_JSON) {
   const archive = loadArchive(archivePath);
   let moved = 0;
   for (const [id, entry] of Object.entries(index.entries)) {
-    if (entry.status !== 'active' || entry.consolidatedInto) {
+    if (isColdStatus(entry)) {
       removeFromInvertedIndexes(index, id, entry);
       archive.entries[id] = entry;
       delete index.entries[id];
@@ -89,11 +107,14 @@ function saveIndex(index, indexPath = INDEX_JSON, archivePath = ARCHIVE_JSON) {
   const archiveCount = splitArchive(index, archivePath);
   index.updated = new Date().toISOString();
   const entries = Object.values(index.entries);
+  const activeEntries = entries.filter(e => e.status === 'active' && !e.consolidatedInto);
+  const candidateCount = entries.filter(e => e.status === 'candidate' && !e.consolidatedInto).length;
   index.stats.totalEntries = entries.length + archiveCount;
-  index.stats.activeEntries = entries.length;
+  index.stats.activeEntries = activeEntries.length; // 候选/rejected 不计入活跃
   index.stats.archivedEntries = archiveCount;
+  index.stats.candidates = candidateCount;
   index.stats.byCategory = {};
-  for (const e of entries) {
+  for (const e of activeEntries) {
     index.stats.byCategory[e.category] = (index.stats.byCategory[e.category] || 0) + 1;
   }
   atomicWriteWithBackup(indexPath, JSON.stringify(index, null, 2));
@@ -142,7 +163,8 @@ function rebuildInvertedIndexes(index) {
   index.entityIndex = {};
   index.timeline = {};
   for (const [id, entry] of Object.entries(index.entries)) {
-    if (entry.status !== 'active' || entry.consolidatedInto) continue;
+    // 候选也入倒排索引（供重复出现晋升 / 去重发现），但不进 L1/L2（渲染层按 active 过滤）
+    if ((entry.status !== 'active' && entry.status !== 'candidate') || entry.consolidatedInto) continue;
     updateInvertedIndexes(index, id, entry);
   }
 }
@@ -163,6 +185,7 @@ function getHotEntries(index, days) {
 }
 
 module.exports = {
-  normalizeIndex, emptyIndex, loadIndex, loadArchive, saveArchive, splitArchive, saveIndex,
+  normalizeIndex, normalizeEntry, emptyIndex, loadIndex, loadArchive, saveArchive,
+  splitArchive, saveIndex, isColdStatus,
   nextEntryId, updateInvertedIndexes, removeFromInvertedIndexes, rebuildInvertedIndexes, getHotEntries
 };

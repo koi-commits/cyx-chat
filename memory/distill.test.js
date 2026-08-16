@@ -140,7 +140,7 @@ test('deduplicateAndMerge: LLM 语义去重补启发式漏判（字面异、语�
   const newEntries = [{ fact: 'lzt 无辣不欢', entity: 'lzt', keywords: ['辣'], date: todayCN() }];
   const llmFn = async () => '[{"idx":0,"match":"e-001"}]';
 
-  const accepted = await d.deduplicateAndMerge(index, newEntries, llmFn);
+  const { accepted } = await d.deduplicateAndMerge(index, newEntries, {}, llmFn);
 
   assert.equal(accepted.length, 0, '语义重复不应新增条目');
   assert.ok(index.entries['e-001'].history, '应并入正身 history');
@@ -156,7 +156,7 @@ test('deduplicateAndMerge: 改动词守卫——LLM 不合并矛盾（那是取�
   const newEntries = [{ fact: 'lzt 不再爱吃辣', entity: 'lzt', keywords: ['辣'], date: todayCN() }];
   const llmFn = async () => '[{"idx":0,"match":"e-001"}]';
 
-  const accepted = await d.deduplicateAndMerge(index, newEntries, llmFn);
+  const { accepted } = await d.deduplicateAndMerge(index, newEntries, {}, llmFn);
 
   assert.equal(accepted.length, 1, '矛盾事实不应被 LLM 误合并掉');
   const keeper = index.entries['e-001'];
@@ -263,6 +263,125 @@ test('saveIndex/loadIndex 往返: 冷数据迁出 + 计数一致', () => {
     assert.equal(loaded.stats.activeEntries, 1, 'activeEntries=1');
     assert.equal(loaded.stats.archivedEntries, 1, 'archivedEntries=1');
     assert.equal(loaded.stats.totalEntries, 2, 'totalEntries=2');
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+// ==================== 记忆纠错层 tier 1+2（2026-08-16）====================
+
+test('tier4 splitArchive: candidate/rejected 留在主索引（供审阅/CLI），只迁冷状态', () => {
+  const dir = tmpDir();
+  const arch = path.join(dir, 'archive.json');
+  try {
+    const index = d.emptyIndex();
+    addEntry(index, { id: 'e-001', fact: 'lzt 爱吃辣', status: 'active', keywords: ['辣'] });
+    addEntry(index, { id: 'e-002', fact: '待判断的短事', status: 'candidate', keywords: ['短'] });
+    addEntry(index, { id: 'e-003', fact: '被拒绝的错误记忆', status: 'rejected', keywords: ['错'] });
+    addEntry(index, { id: 'e-004', fact: '旧事实已归档', status: 'archived', keywords: ['旧'] });
+    addEntry(index, { id: 'e-005', fact: '被 supersede 的旧条目', status: 'superseded', keywords: ['sup'] });
+
+    const count = d.splitArchive(index, arch);
+
+    assert.equal(count, 2, '应只迁出 archived + superseded 两条冷状态');
+    assert.deepEqual(Object.keys(index.entries).sort(), ['e-001', 'e-002', 'e-003'], 'active+candidate+rejected 都留主索引');
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('tier4 computeConfidence: 已知实体/长句/多关键词加分，未归类/短句减分', () => {
+  assert.ok(d.computeConfidence({ entity: 'lzt', fact: 'lzt 最近开始每天跑步五公里减肥', keywords: ['跑步', '减肥'] }) > 0.7, '已知实体+长句+多关键词 → 高置信');
+  assert.ok(d.computeConfidence({ entity: '未归类', fact: '短事', keywords: [] }) < 0.5, '未归类+短句 → 低置信');
+  assert.equal(d.computeConfidence({ entity: 'lzt', fact: 'lzt 承诺每天说早安', keywords: ['承诺'] }), 0.75, '已知实体+强烈表达词 → 0.75');
+});
+
+test('tier4 decideEntryStatus: 强烈表达→active / 未归类过短→candidate / 模糊重叠→candidate / 正常→active', () => {
+  assert.equal(d.decideEntryStatus({ entity: 'lzt', fact: 'lzt 承诺每天说早安' }, false), 'active', '强烈表达词 → 自动晋升');
+  assert.equal(d.decideEntryStatus({ entity: '未归类', fact: '短事' }, false), 'candidate', '未归类+过短 → 候选');
+  assert.equal(d.decideEntryStatus({ entity: 'lzt', fact: 'lzt 最近开始健身了' }, true), 'candidate', '模糊重叠 → 候选');
+  assert.equal(d.decideEntryStatus({ entity: 'lzt', fact: 'lzt 最近开始健身了' }, false), 'active', '正常事实默认 active（自动晋升）');
+});
+
+test('tier4 deduplicateAndMerge: 新条目带 sources[]/confidence/revisions，未归类短句成候选', async () => {
+  const index = d.emptyIndex();
+  const newEntries = [
+    { fact: '某人短事', entity: '未归类', keywords: [], date: todayCN() },        // → candidate
+    { fact: 'lzt 今天买了个新篮球', entity: 'lzt', keywords: ['篮球'], date: todayCN() }, // → active
+  ];
+
+  const result = await d.deduplicateAndMerge(index, newEntries, { log: 'cyx-conversation-log.md' });
+
+  const cand = result.accepted.find(e => e.fact === '某人短事');
+  const act = result.accepted.find(e => e.fact === 'lzt 今天买了个新篮球');
+  assert.equal(cand.status, 'candidate', '未归类短句 → candidate');
+  assert.equal(act.status, 'active', '正常事实 → active');
+  assert.ok(Array.isArray(act.sources) && act.sources[0].log === 'cyx-conversation-log.md', 'sources[0].log 带日志名');
+  assert.match(act.sources[0].excerptHash, /^[0-9a-f]{16}$/, 'excerptHash 是 16 位 hex 指纹');
+  assert.deepEqual(act.revisions, [], '新条目 revisions 为空');
+  assert.ok(act.confidence >= 0 && act.confidence <= 1, 'confidence 在 [0,1]');
+});
+
+test('tier4 deduplicateAndMerge: 重复出现 → 存量 candidate 自动晋升（accepted 不新增）', async () => {
+  const index = d.emptyIndex();
+  addEntry(index, { id: 'e-001', fact: 'lzt 爱吃辣', entity: 'lzt', status: 'candidate', keywords: ['辣'] });
+
+  const newEntries = [{ fact: 'lzt 爱吃辣', entity: 'lzt', keywords: ['辣'], date: todayCN() }];
+  const result = await d.deduplicateAndMerge(index, newEntries, {});
+
+  assert.equal(result.accepted.length, 0, '重复事实不再新增条目');
+  assert.equal(result.promoted.length, 1, '应记录一次自动晋升');
+  assert.equal(result.promoted[0].id, 'e-001', '晋升的是存量候选');
+  assert.equal(index.entries['e-001'].status, 'active', '候选转 active');
+  assert.ok(index.entries['e-001'].history.some(h => h.fact === 'lzt 爱吃辣'), '重复证据进 history');
+});
+
+test('tier4 normalizeEntry 读时兜底: 存量条目自动补齐 sources/revisions/confidence', () => {
+  const idx = d.normalizeIndex({ entries: { 'e-001': { id: 'e-001', fact: '旧事实', status: 'active' } } });
+  assert.deepEqual(idx.entries['e-001'].sources, [], '存量条目 sources 兜底为空数组');
+  assert.deepEqual(idx.entries['e-001'].revisions, [], '存量条目 revisions 兜底为空数组');
+  assert.equal(idx.entries['e-001'].confidence, null, '存量条目 confidence 兜底为 null');
+});
+
+test('tier4 pendingCandidates + generateReview: 只列 candidate，含 CLI 提示与检索地图', () => {
+  const index = d.emptyIndex();
+  addEntry(index, { id: 'e-001', fact: 'lzt 爱吃辣', status: 'active', keywords: ['辣'] });
+  addEntry(index, { id: 'e-002', fact: '待判断的短事', status: 'candidate', entity: '未归类', keywords: [] });
+  addEntry(index, { id: 'e-003', fact: '被拒绝的错误记忆', status: 'rejected', keywords: ['错'] });
+
+  const pending = d.pendingCandidates(index);
+  assert.equal(pending.length, 1, '只列 candidate');
+  assert.equal(pending[0].id, 'e-002', '候选是 e-002');
+
+  const md = d.generateReview(index, { promoted: [{ id: 'e-099', fact: '旧候选重复出现', from: 'repeat' }], superseded: [{ id: 'e-005', oldId: 'e-004', fact: '纠正' }] });
+  assert.ok(md.includes('待确认候选（1 条）'), '候选计数');
+  assert.ok(md.includes('`e-002`'), '候选 id 出现');
+  assert.ok(md.includes('--confirm'), 'CLI 提示出现');
+  assert.ok(md.includes('待确认候选（0 条）') === false, 'active 不算候选');
+  assert.ok(md.includes('旧候选重复出现'), '自动晋升行');
+  assert.ok(md.includes('纠正'), '冲突替代行');
+});
+
+test('tier4 writeReviewIfNeeded: 有候选时写文件，无候选且无事件时不写；writeReviewAlways 清理', () => {
+  const dir = tmpDir();
+  const reviewPath = path.join(dir, 'memory-review.md');
+  try {
+    const withCand = d.emptyIndex();
+    addEntry(withCand, { id: 'e-001', fact: '待判断短事', status: 'candidate', entity: '未归类', keywords: [] });
+    d.writeReviewIfNeeded(withCand, {}, reviewPath);
+    assert.ok(fs.existsSync(reviewPath), '有候选 → 写审阅页');
+    assert.ok(fs.readFileSync(reviewPath, 'utf8').includes('待确认候选（1 条）'), '审阅页列出候选');
+
+    // 清掉候选后：writeReviewAlways 把审阅页清空（无待判断项）
+    withCand.entries['e-001'].status = 'active';
+    d.writeReviewAlways(withCand, reviewPath);
+    assert.ok(fs.readFileSync(reviewPath, 'utf8').includes('当前无待判断候选'), '无候选 → 审阅页显示空态');
+
+    // 无候选且无事件 → writeReviewIfNeeded 不写（保持现状）
+    const quiet = d.emptyIndex();
+    const quietPath = path.join(dir, 'quiet.md');
+    d.writeReviewIfNeeded(quiet, {}, quietPath);
+    assert.ok(!fs.existsSync(quietPath), '无候选无事件 → 不生成审阅页');
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }

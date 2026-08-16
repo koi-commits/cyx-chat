@@ -1646,7 +1646,7 @@ function processOutbound(raw, cc) {
 }
 
 // === 主逻辑 ===
-const wss = new WebSocketServer({ port: LISTEN });
+const wss = new WebSocketServer({ port: LISTEN, host: '127.0.0.1' });
 console.log(`[filter] listening on :${LISTEN} → ${UPSTREAM}`);
 
 let ll = null;              // 上游连接（LLOneBot）—— 持久化，不随 cc-connect 断开
@@ -1663,7 +1663,7 @@ const MAX_RECENT = 5;
 // === 调试镜像（:3004）—— shelter-gateway 被动监听 cyx 发出的真实回复 ===
 const MIRROR_PORT = Number(process.env.FILTER_MIRROR_PORT) || ports.mirror;
 let mirror = null;
-const mirrorWss = new WebSocketServer({ port: MIRROR_PORT });
+const mirrorWss = new WebSocketServer({ port: MIRROR_PORT, host: '127.0.0.1' });
 mirrorWss.on('connection', (ws) => {
   console.log(`[filter] mirror client connected on :${MIRROR_PORT}`);
   mirror = ws;
@@ -1878,7 +1878,7 @@ const injectServer = http.createServer(async (req, res) => {
     res.end(JSON.stringify({ error: 'internal_error', message: e.message }));
   }
 });
-injectServer.listen(INJECT_PORT, () => console.log(`[filter] inject http on :${INJECT_PORT}`));
+injectServer.listen(INJECT_PORT, '127.0.0.1', () => console.log(`[filter] inject http on 127.0.0.1:${INJECT_PORT}`));
 
 // === 上游连接管理（filter.js → LLOneBot :3001）===
 function connectUpstream() {
