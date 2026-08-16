@@ -357,6 +357,24 @@ async function main() {
     !!bsFound && textOf(bsFound).includes('女娲/output/王冬儿-人物画像卡.md') && !textOf(bsFound).includes('\\'),
     bsFound ? textOf(bsFound) : '(未送达)');
 
+  // 9g. 正文里的 CQ 图片码示例（file 不存在）→ 不转 image、原文保留送达（2026-08-16 事故：
+  // cyx 讲斜杠影响时写了 `[CQ:image,file=file:///D:/...]` 示例 → cqToArray 照转 image → LLBot「路径不存在」整条 send 失败被吞）
+  const before9g = outbound.length;
+  cc.send(JSON.stringify({
+    action: 'send_private_msg',
+    params: { user_id: 2677900455, message: 'CQ 图片码示例：[CQ:image,file=file:///D:/不存在/示例.png]，这条要能送达', self_id: 3981196346 },
+  }));
+  await sleep(400);
+  const cqMsg = outbound.slice(before9g).map(JSON.parse).find((m) => textOf(m).includes('示例.png'));
+  const cqSegs = cqMsg && cqMsg.params?.message;
+  check('CQ 示例: 含无效 CQ 图片码的消息仍送达 LLBot', !!cqMsg, JSON.stringify(outbound.slice(before9g)));
+  check('CQ 示例: 无效 file 不转 image segment',
+    !!cqMsg && (!Array.isArray(cqSegs) || !cqSegs.some((s) => s?.type === 'image')),
+    JSON.stringify(cqSegs));
+  check('CQ 示例: CQ 码原文保留（文本可见，不吞）',
+    !!cqMsg && textOf(cqMsg).includes('[CQ:image,file=file:///D:/不存在/示例.png]'),
+    cqMsg ? textOf(cqMsg) : '(未送达)');
+
   // 收尾
   try { mws.close(); } catch {}
   try { cc.close(); } catch {}

@@ -1292,8 +1292,17 @@ function cqToArray(text) {
       const fileMatch = params.match(/file=([^,\]]+)/);
       if (fileMatch) {
         let file = fileMatch[1].trim();
-        // 保留 file:/// 前缀——LLOneBot 需要它识别绝对路径
-        segments.push({ type: 'image', data: { file } });
+        // 校验本地文件存在性——正文里的 `[CQ:image,file=file:///D:/...]` 示例不是真实文件，
+        // 照转 image segment 会让 LLBot 报「路径不存在」整条 send 失败被吞（2026-08-16 事故）。
+        // file:/// 前缀 + 文件不存在 → 保留原始 CQ 码文本（lzt 能看到示例内容，消息不吞）；
+        // base64:// / 相对路径等照转（非 file:/// 不做存在性判断，保持旧行为）。
+        const localPath = file.startsWith('file:///') ? file.slice('file:///'.length) : null;
+        if (localPath !== null && !fs.existsSync(localPath)) {
+          segments.push({ type: 'text', data: { text: match[0] } });
+        } else {
+          // 保留 file:/// 前缀——LLOneBot 需要它识别绝对路径
+          segments.push({ type: 'image', data: { file } });
+        }
       }
     } else if (cqType === 'mface') {
       // LLOneBot 不支持发送 mface（只能收不能发）——出站遇到一律转本地贴纸图或丢弃。
