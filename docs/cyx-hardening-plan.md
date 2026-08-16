@@ -103,7 +103,7 @@
 **动作**
 1. `memory-index.json` 条目 schema 扩展：`status`（candidate / active / superseded / rejected）、`confidence`、`sources[{log, exchangeId, excerptHash}]`、`createdAt`、`revisions[]`。**存量条目向后兼容**（默认 `active` + 空 sources/revisions，一次性迁移或读写兜底）。
 2. distill.js：candidate 提取带来源；**自动晋升**（重复出现 / 强烈表达）；冲突沿用已有 supersede 链；`memory-review.md` 只在"有 candidate 或本次有冲突"时生成/更新，列出待判断项。
-3. CLI：distill.js 扩展 `--confirm <id>` / `--reject <id>` / `--replace <id> <newtext>`，作覆盖手段。
+3. CLI：distill.js 扩展 `--confirm <id>` / `--reject <id>` / `--replace <id> <newtext>`，作覆盖手段。**更简单的日常做法（2026-08-16 追加）**：`node status.js` 看到「记忆审批 ⏳ N 条待审批 · 回车可处理」行 → 回车 → 逐条 `1 确认 / 2 拒绝 / 3 替换 / 回车=跳过`，当场处理完不用记命令。status 交互与 CLI 走同一写路径（`commitReview`），行为完全一致。
 4. 硬规则：
    - **确认/拒绝/替换命令只走 CLI，绝不进 QQ 管道**（否则 lzt 一句"确认第 1 条"会被 watch.js 录下、distill 再提炼成新事实——递归陷阱）。
    - candidate 未晋升前**不进 L1/L2 上下文**。
