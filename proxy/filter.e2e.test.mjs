@@ -52,6 +52,10 @@ function startFakeLLBot() {
           if (text.includes('__NOACK__')) return;   // no_ack 测试：不回执，等 filter echo 超时
           if (text.includes('__FAIL_SEND__')) {     // send_failed 测试：LLBot 拒绝（retcode≠0）
             ws.send(JSON.stringify({ status: 'failed', retcode: 100, data: { message_id: -1 }, echo: m.echo }));
+          } else if (text.includes('__NEG_MSGID__')) { // qqnt 真实成功回执：message_id 是 signed int32 负数（实测 -1880515608，2026-08-16）
+            ws.send(JSON.stringify({ status: 'ok', retcode: 0, data: { message_id: -2000000 }, echo: m.echo }));
+          } else if (text.includes('__FAIL_NULL__')) { // 真实失败回执形状：data:null 无 message_id
+            ws.send(JSON.stringify({ status: 'failed', retcode: 1200, data: null, echo: m.echo }));
           } else {
             ws.send(JSON.stringify({ status: 'ok', retcode: 0, data: { message_id: ++messageIdSeq }, echo: m.echo }));
           }
@@ -303,6 +307,29 @@ async function main() {
   check('出站事件: no_ack 命中（回执超时）',
     (m9b.outboundEvents || []).slice(before9b).some((e) => e.kind === 'error' && e.hop === 'no_ack'),
     JSON.stringify((m9b.outboundEvents || []).slice(before9b)));
+
+  // 9d. 成功回执 message_id 为负（qqnt signed int32，实测 -1880515608）→ 仍计 delivered（修复：> 0 误判 send_failed）
+  const before9d = (m9b.outboundEvents || []).length;
+  await post('/send', { text: '__NEG_MSGID__ 负数 message_id 成功（qqnt 真实场景）', safety: true });
+  await sleep(300);
+  const m9d = await getMetrics();
+  check('出站事件: 负数 message_id 回执记 delivered（hop=ok）',
+    (m9d.outboundEvents || []).slice(before9d).some((e) => e.kind === 'delivered' && e.hop === 'ok'),
+    JSON.stringify((m9d.outboundEvents || []).slice(before9d)));
+  check('出站事件: 负数 message_id 不误记 error',
+    !(m9d.outboundEvents || []).slice(before9d).some((e) => e.kind === 'error'),
+    JSON.stringify((m9d.outboundEvents || []).slice(before9d)));
+
+  // 9e. 失败回执 data:null（实测 {status:'failed',retcode:1200,data:null}）→ 记 send_failed 且立即 resolve（不吞成 no_ack）
+  const before9e = (m9d.outboundEvents || []).length;
+  const r9e = await post('/send', { text: '__FAIL_NULL__ data:null 失败回执', safety: true }); // 立即 resolve error，不等 echo 超时
+  await sleep(300);
+  const m9e = await getMetrics();
+  check('出站事件: data:null 失败回执记 send_failed',
+    (m9e.outboundEvents || []).slice(before9e).some((e) => e.kind === 'error' && e.hop === 'send_failed'),
+    JSON.stringify((m9e.outboundEvents || []).slice(before9e)));
+  check('/send: data:null 失败立即 resolve phase=error',
+    r9e.phase === 'error', JSON.stringify(r9e));
 
   // 9c. upstream_offline：LLBot 不在线 → 排队缓存（terminate 单连接，模拟 LLBot 掉线；重连首退 1s 未到即 send）
   llConn.terminate();

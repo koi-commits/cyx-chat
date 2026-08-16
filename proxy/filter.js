@@ -231,7 +231,7 @@ function detectIntimate(text) {
 }
 
 // === M4.3 可观测性：结构化指标（纯内存计数，零 IO，不阻塞消息路径）===
-// 出站三态（4.3.2 audit）：attempt = ll.send 发出 / delivered = 收到 LLBot 回执 message_id>0 / error = 报错或断线缓存
+// 出站三态（4.3.2 audit）：attempt = ll.send 发出 / delivered = 收到 LLBot 回执 message_id 非 0 / error = 报错或断线缓存
 const metrics = {
   startMs: Date.now(),
   drops: {
@@ -251,13 +251,20 @@ function markQueueDepth(kind, n) { if (n > metrics.queue[kind]) metrics.queue[ki
 // 出站事件时间戳环（M4.3.2 分级，2026-08-16）：累计计数会随进程重启归零、且看不出时间分布，
 // 记录最近事件的 kind+hop 供 status 算「最近 1h/24h」与「错误在哪一跳」。
 //   kind: attempt（发出）/ delivered（LLBot 回执确认）/ error
-//   hop:  ok（成功路径） / upstream_offline（上游不在线→排队） / send_failed（LLBot 回执 retcode≠0）
+//   hop:  ok（成功路径） / upstream_offline（上游不在线→排队） / send_failed（LLBot 回执 retcode≠0 或 message_id 无效）
 //         / encode_failed（构造异常 fail-closed） / no_ack（已发出但回执超时）
 const OUTBOUND_EVENTS_CAP = 200;
 const outboundEvents = [];
 function pushOutboundEvent(kind, hop) {
   outboundEvents.push({ ts: Date.now(), kind, hop });
   if (outboundEvents.length > OUTBOUND_EVENTS_CAP) outboundEvents.shift();
+}
+
+// 出站回执成功判定：retcode===0 且 message_id 为非零 number。
+// qqnt 模式 message_id 是 signed int32（实测负值如 -1880515608），负值同样是有效 ID，> 0 会把真实成功误判 send_failed；
+// message_id=0/缺失/非 number → 不算送达（filter 本地合成 ack 约定 message_id:0 走 cc.send 不经此路径）。
+function isReceiptDelivered(m) {
+  return m.retcode === 0 && typeof m.data?.message_id === 'number' && m.data.message_id !== 0;
 }
 
 // pendingInject：一次进行中的 physio 注入往返（cyx 回复到达时改写目标送达主人；超时/结束后清空 → 迟到回复走原 drop）
@@ -1731,7 +1738,7 @@ function cleanCareText(raw) {
 }
 
 // 直接给目标用户发送文本（走 ll → LLOneBot；ll 断线 → 缓存 outboundQueue 等重连回放）
-// M4.3.2 audit：返回真实送达回执——delivered = LLBot 回执 message_id>0 / attempt = 已发但回执超时 / error = 断线缓存
+// M4.3.2 audit：返回真实送达回执——delivered = LLBot 回执 message_id 非 0 / attempt = 已发但回执超时 / error = 断线缓存
 let echoSeq = 0;
 const pendingEchoes = new Map(); // echo -> { resolve, timer }
 const ECHO_TIMEOUT_MS = Number(process.env.FILTER_ECHO_TIMEOUT_MS) || 5000; // 等 LLBot 回执的窗口（正常毫秒级返回；E2E 压小测 no_ack）
@@ -1927,16 +1934,18 @@ function connectUpstream() {
     } catch {}
 
     // M4.3.2 audit：LLBot 动作回执（send_private_msg 送达确认）→ 出站三态计数 + 解 pending echo
+    // 外层同时接受 status==='failed'：失败回执实测是 {status:'failed',retcode:1200,data:null}（无 message_id），
+    // 只按 message_id 判型会把失败吞掉（pendingEchoes 干等 5s 记 no_ack）；成功判定见 isReceiptDelivered。
     try {
       const m = JSON.parse(raw);
-      if (m && m.status && typeof m.retcode === 'number' && m.data && typeof m.data.message_id === 'number') {
-        if (m.retcode === 0 && m.data.message_id > 0) { metrics.outbound.delivered++; pushOutboundEvent('delivered', 'ok'); }
-        else { metrics.outbound.errors++; pushOutboundEvent('error', 'send_failed'); } // LLBot 回执 retcode≠0 → QQ 发送失败
+      if (m && typeof m.retcode === 'number' && (m.status === 'failed' || (m.data && typeof m.data.message_id === 'number'))) {
+        if (isReceiptDelivered(m)) { metrics.outbound.delivered++; pushOutboundEvent('delivered', 'ok'); }
+        else { metrics.outbound.errors++; pushOutboundEvent('error', 'send_failed'); } // retcode≠0 或 message_id 非有效
         if (m.echo && pendingEchoes.has(m.echo)) {
           const p = pendingEchoes.get(m.echo);
           pendingEchoes.delete(m.echo);
           clearTimeout(p.timer);
-          p.resolve(m.retcode === 0 && m.data.message_id > 0
+          p.resolve(isReceiptDelivered(m)
             ? { status: 'delivered', phase: 'delivered', messageId: m.data.message_id }
             : { status: 'error', phase: 'error', retcode: m.retcode });
         }
