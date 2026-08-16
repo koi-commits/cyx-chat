@@ -1,6 +1,6 @@
 # cyx 系统加固与治理方案
 
-> 状态：**步骤 1（安全收口）+ 步骤 2（shelter 标注）+ 步骤 3（status.js）+ 步骤 4（记忆纠错层）已完成（2026-08-16）**；步骤 5 门控待触发。
+> 状态：**步骤 1（安全收口）+ 步骤 2（shelter 标注）+ 步骤 3（status.js）+ 步骤 4（记忆纠错层）已完成（2026-08-16）**；步骤 5 门控待触发。**本批追加收口（2026-08-16）**：physio 安全改动已提交 + filter 出站错误分级提示已落地 + 记忆高影响事实规则已上线——见下方「〇、下一阶段」与执行记录。
 > 定案日期：2026-08-16（grilling 逐项确认）。
 > 尺度：个人系统、非量产。每项独立可交付，做完一步可喊停再评估。
 
@@ -14,6 +14,20 @@
 > - 步骤 4 记忆纠错层 tier 1+2 已完成并验证（改动全部在 `cyx-chat\memory\distill\`，真实 index.json 未写入——仅 `--dry` 验证 + 24/24 单测；改动前已备份 `memory-index.json.pre-tier4-schema-2026-08-16.bak`）。**实现要点**：① schema 扩展 `status/confidence/sources[]/revisions[]`，`normalizeEntry` 读时兜底（存量条目零迁移、向后兼容）；② **splitArchive 陷阱已解决**——candidate/rejected 留在主索引（供审阅/CLI 用）但渲染层按 `status==='active'` 过滤，**天然不进 L1/L2**；③ candidate 判定只在风险信号触发（未归类+短句 / 模糊重叠 sim∈[0.45,0.6)），默认 active——保住"自动晋升而非人工预审"哲学；④ 重复出现 → 存量 candidate 自动晋升（promoteCandidate）；⑤ CLI `--confirm <id>` / `--reject <id>` / `--replace <id> <text>` 在 `main()` 顶部分发，watch.js 只传 `--force`（已核实），**QQ 管道物理上触不到**；⑥ `--replace`/`--reject` 把旧事实推进 `revisions`（保留最近 10 版，绝不截断真相），`--reject` 只改 status；⑦ `memory-review.md` 仅在"有候选 或 本次有冲突/晋升"时写，CLI 命令后强制重建（已决项从列表消失）；⑧ `deduplicateAndMerge` 返回值改为 `{accepted, promoted, superseded}`。**验收**：真实索引 `--gen-now --dry` 正常重建（15KB）、`--confirm/--replace --dry` 预览正确、24/24 单测通过（含 7 组 tier4 测试）。**遗留**：管道在线，未做真实写盘 E2E——真实 `--confirm/--reject/--replace` 由 lzt 在出现候选后自行执行（命令即人工触发）。
 > - **整体验收（2026-08-16 汇报，实测确认）**：五步收口齐——步骤 1 filter 三端口全 loopback（netstat 实测 `127.0.0.1:3002/3003/3004` 同属 filter PID 33456，无裸监听）+ physio fail-open 收窄仅 `--test`（auth 10/10、全量 144/144）+ 裸监听扫描仅 GCUBridge（OEM，仅记录）；步骤 2 shelter 三标注冒烟通过、行为零改变；步骤 3 status.js 上线实测健康（LLBot 已登录 lastMetaAge 44s / filter `ccAlive:true` / 会话活跃最后回复 03:43）；步骤 4 记忆纠错层经真实 distill 验证（一次真实 `--force` 产出 4 新条目全部带真实 `sources[{log,excerptHash}]`+confidence，e-1107 命中强烈表达自动晋升，0 候选→`memory-review.md` 正确不写，24/24 单测）；步骤 5 人格回归**门控未触发**。附加收口：shelter :3093 loopback + sai-server :3094 + HOST 0.0.0.0→127.0.0.1 已冒烟验证、进程已杀端口释放。**遗留两项**：① sai-server 自身监听仍 0.0.0.0（待定是否收窄）；② HOST 收窄后 sai-app 移动端 Tailscale 直连 shelter 失效。
 > - **记忆审批并入 status（2026-08-16 追加）**：步骤 4 的审批改成在 status.js 里直接处理——`node status.js` 看到「记忆审批 ⏳ N 条待审批 · 回车可处理」行，回车确认后逐条 `1 确认 / 2 拒绝 / 3 替换 / 回车=跳过`，不用记第二个命令。review.js 重构出 **`mutateReview`（纯内存动作）/`commitReview`（落盘+重建派生）**，CLI、status 交互、单测共用同一层，行为一致。踩坑：Node `readline.question` 在管道 stdin 下只读第一行就退（pipe EOF 后后续 question 永不回调）→ status.js 改**自研逐行读取器**（按 `\n` 切行缓冲，EOF 后排队行仍可取，TTY/管道都可靠）。E2E 实测：真实 index 注入候选 → `printf 'y\n2\n' | CYX_STATUS_FORCE_REVIEW=1 node status.js` 完整跑通拒绝写路径（reject 落盘 + index.md/memory-now.md/memory-review.md 重建 + 剩 0 条）；测试条目已清理（终态 candidates:0、memory-review.md 恢复自然缺失、快照删除）。**27/27 单测通过**。红线不变：交互只处理本地候选项，命令仍只走 CLI 绝不进 QQ 管道。
+> - **本批追加收口（2026-08-16，审核三项逐一定位后的执行）**：① physio 安全收口改动**已提交**（`907b7d8`——App 经 LAN、云侧车经 loopback 均重连且过鉴权，auth 单测 10/10）；② filter 出站错误**分级提示已落地**——filter.js `/metrics` 新增出站事件时间戳环（`outboundEvents`，cap 200，每次送出发 attempt/回执 delivered/失败 error，失败按跳点打标：`upstream_offline` 上游离线 / `send_failed` 回执 retcode≠0 / `encode_failed` 编码构造失败 / `no_ack` 回执超时），status.js 新增「出站」行（`1h err N · 24h err N · 24h确认率 X% · 跳点分解 · 累计`）——status 从"知道有错误"升级成"知道错误在哪一跳"；E2E 33/33 全过（含三失败跳点命中 + 重连回放），status.js 隔离实例实测渲染正确；③ 记忆层高影响规则上线（见步骤 4 硬规则第 4 条）。**最终 30/30 单测通过**。
+
+---
+
+## 〇、下一阶段（未构成当前失败，2026-08-16 如实标记）
+
+> 审核时点提出三项需诚实标记为"下一阶段"，其中两项本批已收进当期完成，一项仍为真实待办。
+
+| 项 | 状态 | 说明 |
+|----|------|------|
+| physio 安全收口改动提交 | ✅ 本批完成 | 审核时点仍是未提交工作区变更 → 现 `907b7d8` 已提交并验证（App/云侧车重连 + 鉴权通过，auth 10/10） |
+| filter 出站错误分级 | ✅ 本批完成 | 审核时点 status 只报累计数、且 errors 混着离线缓存/发送失败/无回执 → 现按 **1h/24h** + **失败跳点**（上游离线/发送失败/编码失败/无回执）分解展示，E2E + 单测覆盖 |
+| **人格回归系统** | 🔭 **真实下一阶段** | "门控规则已完成" ≠ "回归系统已完成"——harness/两层契约/3-5 种子场景尚未落地。按步骤 5 门槛（下次大改人格画像/模型/filter 时）**一次性**实现并跑前后对比报告；**不提前做成平台** |
+| 记忆高影响事实规则 | ✅ 本批完成 | 健康/身份/住址/时间安排/长期承诺关键词命中 → 即使默认强表达自动晋升也强制 candidate；重复出现只加强、不自动晋升（宁多收漏审，不让误提炼在长期上下文放大） |
 
 ---
 
@@ -108,6 +122,7 @@
    - **确认/拒绝/替换命令只走 CLI，绝不进 QQ 管道**（否则 lzt 一句"确认第 1 条"会被 watch.js 录下、distill 再提炼成新事实——递归陷阱）。
    - candidate 未晋升前**不进 L1/L2 上下文**。
    - 存量 active 条目**不重审**（靠对话纠正 + supersede 兜底）。
+   - **高影响事实强制 candidate（2026-08-16 追加）**：健康 / 身份 / 住址 / 时间安排 / 长期承诺 关键词（`constants.js` `HIGH_IMPACT_KEYWORDS`，宁多勿漏）命中 → 即使默认强表达自动晋升，也先给 lzt 过审；**重复出现只加强、不自动晋升**（避免一次误提炼在长期上下文放大）。日常高频词（答应/决定/考试/生病/吃药）刻意不收，防止淹没审阅队列。
 
 **验收**：一次 distill 后新条目带 `source`；`--reject` 一条错误记忆后它不再进上下文；有候选/冲突时 review.md 列出待判断项；index.md / memory-now.md 重建正常。
 

@@ -56,6 +56,7 @@ module.exports = {
   computeConfidence: dedupe.computeConfidence,
   decideEntryStatus: dedupe.decideEntryStatus,
   promoteCandidate: dedupe.promoteCandidate,
+  isHighImpact: dedupe.isHighImpact,
   pendingCandidates: review.pendingCandidates,
   generateReview: review.generateReview,
   writeReviewIfNeeded: review.writeReviewIfNeeded,

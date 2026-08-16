@@ -12,7 +12,7 @@ const { nextEntryId, updateInvertedIndexes, removeFromInvertedIndexes } = requir
 const {
   AGREEMENT_CHANGE_WORDS, ANCHOR_MERGE_MAX_LEN, todayCN,
   STRONG_ASSERTION_WORDS, KNOWN_ENTITIES, CANDIDATE_SHORT_FACT,
-  CANDIDATE_AMBIGUOUS_MIN, CANDIDATE_AMBIGUOUS_MAX
+  CANDIDATE_AMBIGUOUS_MIN, CANDIDATE_AMBIGUOUS_MAX, HIGH_IMPACT_KEYWORDS
 } = require('./constants');
 
 // === 记忆纠错层（tier 1+2）—— 纯函数，供审阅/测试复用 ===
@@ -37,26 +37,42 @@ function computeConfidence(fact) {
   return Math.max(0, Math.min(1, Math.round(c * 100) / 100));
 }
 
+// 高影响事实（健康/身份/住址/时间安排/长期承诺，2026-08-16）：宁多收漏审
+function isHighImpact(text) {
+  const t = String(text || '');
+  return HIGH_IMPACT_KEYWORDS.some(w => t.includes(w));
+}
+
 // 候选判定：只有风险信号才标 candidate，否则默认 active。
 // ① 强烈表达 → 自动晋升（active） ② 实体未归类 + 过短 → 需要人判断
 // ③ 与现有 active 模糊重叠（[0.45, 0.6)，既非清断重复也非清断矛盾）→ 需要人判断
+// ④ 高影响事实（2026-08-16，步骤 4 追加）→ 强制 candidate——**即使默认强表达自动晋升**，
+//    一次误提炼在长期上下文里放大的代价，比审阅队列多一条的代价大得多
 function decideEntryStatus(fact, ambiguousMatch) {
   const text = fact.fact || '';
+  if (isHighImpact(text)) return 'candidate';
   if (STRONG_ASSERTION_WORDS.some(w => text.includes(w))) return 'active';
   if ((fact.entity || '未归类') === '未归类' && text.length < CANDIDATE_SHORT_FACT) return 'candidate';
   if (ambiguousMatch) return 'candidate';
   return 'active';
 }
 
-// 重复出现 → 自动晋升：存量 candidate 吸收新事实、转 active、置信度上浮
+// 重复出现 → 自动晋升：存量 candidate 吸收新事实、转 active、置信度上浮。
+// 返回是否真的晋升（高影响候选只加强、不自动晋升——待 lzt 人工确认，2026-08-16）。
 function promoteCandidate(candidate, fact, today) {
   appendHistory(candidate, {
     id: null, date: fact.date || today, fact: fact.fact,
     keywords: fact.keywords, source: { ref: today }
   }, today);
+  if (isHighImpact(candidate.fact)) {
+    candidate.confidence = Math.min(1, Math.round(((candidate.confidence ?? 0.5) + 0.1) * 100) / 100);
+    candidate.updated = new Date().toISOString();
+    return false;
+  }
   candidate.status = 'active';
   candidate.confidence = Math.min(1, Math.round(((candidate.confidence ?? 0.5) + 0.2) * 100) / 100);
   candidate.updated = new Date().toISOString();
+  return true;
 }
 
 // LLM 语义去重（P2 #16，批量）：启发式漏掉"语义同但字面异"的重复。纯增量，失败回退 {}。
@@ -173,11 +189,15 @@ async function deduplicateAndMerge(index, newEntries, opts = {}, llmFn = callCla
           sharedContentAnchors(fact.fact, existing.fact).length >= 1 ||
           (agreementKeyOf(fact.fact) && agreementKeyOf(fact.fact) === agreementKeyOf(existing.fact));
         if (repeat) {
-          promoteCandidate(existing, fact, today);
+          const didPromote = promoteCandidate(existing, fact, today);
           removeFromInvertedIndexes(index, existing.id, existing);
           updateInvertedIndexes(index, existing.id, existing);
-          promoted.push({ id: existing.id, fact: existing.fact, from: 'repeat' });
-          console.log(`[distill] 自动晋升（重复出现） ${existing.id}: "${fact.fact.slice(0, 30)}..."`);
+          if (didPromote) {
+            promoted.push({ id: existing.id, fact: existing.fact, from: 'repeat' });
+            console.log(`[distill] 自动晋升（重复出现） ${existing.id}: "${fact.fact.slice(0, 30)}..."`);
+          } else {
+            console.log(`[distill] 高影响候选加强（不自动晋升，待审批） ${existing.id}: "${fact.fact.slice(0, 30)}..."`);
+          }
           isDuplicate = true;
           break;
         }
@@ -294,4 +314,4 @@ async function deduplicateAndMerge(index, newEntries, opts = {}, llmFn = callCla
   return { accepted, promoted, superseded };
 }
 
-module.exports = { semanticDedupBatch, deduplicateAndMerge, computeConfidence, decideEntryStatus, promoteCandidate, sha256 };
+module.exports = { semanticDedupBatch, deduplicateAndMerge, computeConfidence, decideEntryStatus, promoteCandidate, isHighImpact, sha256 };

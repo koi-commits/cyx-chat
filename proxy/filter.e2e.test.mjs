@@ -22,6 +22,7 @@ const KOI_QQ = identity.qq.lzt;
 const CYX_QQ = identity.qq.cyx;
 const REPLY_TIMEOUT_MS = 800; // 生产 20s，测试压到 800ms
 const ACTIVE_WINDOW_MS = 800; // 生产 15min，测试压到 800ms（用后即衰）
+const ECHO_TIMEOUT_MS = 600;  // 生产 5s，测试压到 600ms（测 no_ack 回执超时）
 
 const failures = [];
 function check(name, cond, extra = '') {
@@ -33,22 +34,33 @@ function check(name, cond, extra = '') {
 let llConn = null;
 let messageIdSeq = 1000; // 假 LLOneBot 的送达回执 message_id 自增
 const outbound = []; // filter.js → 假 LLOneBot 的出站消息（原始 JSON string）
-const llWss = new WebSocketServer({ port: LPORT });
-llWss.on('connection', (ws) => {
-  llConn = ws;
-  console.log('[harness] fake LLOneBot: filter connected');
-  ws.on('message', (data) => {
-    const raw = data.toString();
-    outbound.push(raw);
-    // 像真实 LLOneBot 一样回执：带 echo 的出站动作 → 回 status:ok + message_id（filter /send 的真实送达回执，M4.3 audit）
-    try {
-      const m = JSON.parse(raw);
-      if (m && m.echo) {
-        ws.send(JSON.stringify({ status: 'ok', retcode: 0, data: { message_id: ++messageIdSeq }, echo: m.echo }));
-      }
-    } catch {}
+let llWss = null;
+function startFakeLLBot() {
+  llWss = new WebSocketServer({ port: LPORT });
+  llWss.on('connection', (ws) => {
+    llConn = ws;
+    console.log('[harness] fake LLOneBot: filter connected');
+    ws.on('message', (data) => {
+      const raw = data.toString();
+      outbound.push(raw);
+      // 像真实 LLOneBot 一样回执：带 echo 的出站动作 → 回 status:ok + message_id（filter /send 的真实送达回执，M4.3 audit）
+      try {
+        const m = JSON.parse(raw);
+        if (m && m.echo) {
+          const text = typeof m.params?.message === 'string' ? m.params.message
+            : Array.isArray(m.params?.message) ? m.params.message.map((s) => s.data?.text || '').join('') : '';
+          if (text.includes('__NOACK__')) return;   // no_ack 测试：不回执，等 filter echo 超时
+          if (text.includes('__FAIL_SEND__')) {     // send_failed 测试：LLBot 拒绝（retcode≠0）
+            ws.send(JSON.stringify({ status: 'failed', retcode: 100, data: { message_id: -1 }, echo: m.echo }));
+          } else {
+            ws.send(JSON.stringify({ status: 'ok', retcode: 0, data: { message_id: ++messageIdSeq }, echo: m.echo }));
+          }
+        }
+      } catch {}
+    });
   });
-});
+}
+startFakeLLBot();
 function sendInbound(obj) { if (llConn) llConn.send(JSON.stringify(obj)); }
 
 // ---- 假 cc-connect：WS client 连 filter.js；收 [💌 身体信号] 注入 → 200ms 后以 user_id:0 回 cyx 的回复 ----
@@ -103,6 +115,7 @@ const filter = spawn('node', ['filter.js'], {
     FILTER_MIRROR_PORT: String(MPORT),
     FILTER_INJECT_REPLY_TIMEOUT_MS: String(REPLY_TIMEOUT_MS),
     FILTER_ACTIVE_WINDOW_MS: String(ACTIVE_WINDOW_MS),
+    FILTER_ECHO_TIMEOUT_MS: String(ECHO_TIMEOUT_MS),
   },
 });
 filter.stdout.on('data', (d) => process.stdout.write(`  [filter] ${d}`));
@@ -257,6 +270,50 @@ async function main() {
   const tool = outbound.slice(before8).map(JSON.parse).find((m) => toKoi(JSON.stringify(m)) && textOf(m).includes('查到了'));
   check('工具JSON: 消息未丢（送达 ko\'i）', !!tool, JSON.stringify(outbound.slice(before8)));
   check('工具JSON: command 被剥', !!tool && !textOf(tool).includes('command') && !textOf(tool).includes('ls -la'), textOf(tool));
+
+  // —— 9. 出站事件分级（M4.3.2，2026-08-16）：/metrics.outboundEvents 时间戳环 + 失败跳点分解 ——
+  const getMetrics = () => fetch(`http://127.0.0.1:${IPORT}/metrics`).then((r) => r.json());
+  await sleep(500); // 等上面全部出站的 echo 落账
+  const m9 = await getMetrics();
+  check('出站事件: /metrics.outboundEvents 是数组', Array.isArray(m9.outboundEvents), JSON.stringify(m9.outboundEvents && m9.outboundEvents.slice(-3)));
+  const ev9 = m9.outboundEvents || [];
+  check('出站事件: 记录 attempt/delivered 成功路径（hop=ok）',
+    ev9.some((e) => e.kind === 'attempt' && e.hop === 'ok') && ev9.some((e) => e.kind === 'delivered' && e.hop === 'ok'),
+    JSON.stringify(ev9.slice(-6)));
+  check('出站事件: 环内 delivered 数与累计计数一致',
+    ev9.filter((e) => e.kind === 'delivered').length === m9.outbound.delivered,
+    `${ev9.filter((e) => e.kind === 'delivered').length} vs ${m9.outbound.delivered}`);
+
+  // 9a. send_failed：LLBot 回执 retcode≠0 → QQ 发送失败跳
+  const before9a = ev9.length;
+  await post('/send', { text: '__FAIL_SEND__ 这条会被 LLBot 拒绝（测试）', safety: true });
+  await sleep(400);
+  const m9a = await getMetrics();
+  check('出站事件: send_failed 命中（retcode≠0）',
+    (m9a.outboundEvents || []).slice(before9a).some((e) => e.kind === 'error' && e.hop === 'send_failed'),
+    JSON.stringify((m9a.outboundEvents || []).slice(before9a)));
+  check('出站事件: send_failed 计入累计 errors',
+    m9a.outbound.errors === m9.outbound.errors + 1, `${m9a.outbound.errors} vs ${m9.outbound.errors}+1`);
+
+  // 9b. no_ack：已发出但回执超时（FILTER_ECHO_TIMEOUT_MS=600）
+  const before9b = (m9a.outboundEvents || []).length;
+  await post('/send', { text: '__NOACK__ 这条无回执（测试）', safety: true }); // post 本身等 echo 超时（600ms）才 resolve
+  await sleep(350); // 事件落账余量
+  const m9b = await getMetrics();
+  check('出站事件: no_ack 命中（回执超时）',
+    (m9b.outboundEvents || []).slice(before9b).some((e) => e.kind === 'error' && e.hop === 'no_ack'),
+    JSON.stringify((m9b.outboundEvents || []).slice(before9b)));
+
+  // 9c. upstream_offline：LLBot 不在线 → 排队缓存（terminate 单连接，模拟 LLBot 掉线；重连首退 1s 未到即 send）
+  llConn.terminate();
+  await sleep(500); // 等 filter 检测 ll 断开（ll.readyState → CLOSED）
+  const before9c = (m9b.outboundEvents || []).length;
+  await post('/send', { text: '离线排队（测试）', safety: true });
+  const m9c = await getMetrics();
+  check('出站事件: upstream_offline 命中（上游不在线→队列）',
+    (m9c.outboundEvents || []).slice(before9c).some((e) => e.kind === 'error' && e.hop === 'upstream_offline'),
+    JSON.stringify((m9c.outboundEvents || []).slice(before9c)));
+  await sleep(1200); // 等 filter 首退重连回假 LLBot（llWss 仍在监听，自动恢复连接）
 
   // 收尾
   try { mws.close(); } catch {}

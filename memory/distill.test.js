@@ -336,6 +336,50 @@ test('tier4 deduplicateAndMerge: 重复出现 → 存量 candidate 自动晋升�
   assert.ok(index.entries['e-001'].history.some(h => h.fact === 'lzt 爱吃辣'), '重复证据进 history');
 });
 
+test('tier4 高影响事实（2026-08-16 步骤4）: 即使强表达也强制 candidate，普通强表达仍自动晋升', () => {
+  // 高影响 + 强表达词 → 仍 candidate（宁多收漏审，不让误提炼放大）
+  assert.equal(d.decideEntryStatus({ entity: 'lzt', fact: 'lzt 说他们要结婚了' }, false), 'candidate', '结婚（高影响）即使强表达也候选');
+  assert.equal(d.decideEntryStatus({ entity: 'lzt', fact: 'cyx 记住她的血型是 A' }, false), 'candidate', '血型（身份）→ 候选');
+  assert.equal(d.decideEntryStatus({ entity: 'lzt', fact: 'lzt 下个月搬家到新地址' }, false), 'candidate', '搬家（住址）→ 候选');
+  assert.equal(d.decideEntryStatus({ entity: 'lzt', fact: 'lzt 9 月 1 号开学' }, false), 'candidate', '开学（时间安排）→ 候选');
+  // 普通强表达（不在高影响表）不受影响 → 仍自动晋升
+  assert.equal(d.decideEntryStatus({ entity: 'lzt', fact: 'lzt 答应每晚说晚安' }, false), 'active', '答应（普通强表达）仍自动晋升');
+  // 助手函数
+  assert.equal(d.isHighImpact('她过敏很严重'), true, 'isHighImpact: 过敏');
+  assert.equal(d.isHighImpact('lzt 今天吃了好吃的'), false, 'isHighImpact: 日常事实');
+});
+
+test('tier4 deduplicateAndMerge: 高影响新事实 → candidate（即使强表达）', async () => {
+  const index = d.emptyIndex();
+  const newEntries = [
+    { fact: 'lzt 说他们要结婚了', entity: 'cyx↔lzt', keywords: ['结婚'], date: todayCN() }, // 高影响 + 强表达 → candidate
+    { fact: 'lzt 答应每晚说晚安', entity: 'lzt', keywords: ['答应'], date: todayCN() },     // 普通强表达 → active
+  ];
+  const result = await d.deduplicateAndMerge(index, newEntries, {});
+  const marriage = result.accepted.find(e => e.fact === 'lzt 说他们要结婚了');
+  const promise = result.accepted.find(e => e.fact === 'lzt 答应每晚说晚安');
+  assert.equal(marriage.status, 'candidate', '高影响+强表达 → 候选（等 lzt 审批）');
+  assert.equal(promise.status, 'active', '普通强表达 → 自动晋升不变');
+});
+
+test('tier4 promoteCandidate 高影响: 重复出现只加强、不自动晋升；普通候选照常晋升', async () => {
+  const index = d.emptyIndex();
+  addEntry(index, { id: 'e-001', fact: 'lzt 说他们要结婚了', entity: 'cyx↔lzt', status: 'candidate', keywords: ['结婚'] }); // 高影响候选
+  addEntry(index, { id: 'e-002', fact: 'lzt 爱吃辣', entity: 'lzt', status: 'candidate', keywords: ['辣'] });               // 普通候选
+
+  // 高影响候选重复 → 不晋升，留在审阅队列
+  const r1 = await d.deduplicateAndMerge(index, [{ fact: 'lzt 说他们要结婚了', entity: 'cyx↔lzt', keywords: ['结婚'], date: todayCN() }], {});
+  assert.equal(r1.accepted.length, 0, '重复事实不再新增条目');
+  assert.equal(r1.promoted.length, 0, '高影响候选不自动晋升');
+  assert.equal(index.entries['e-001'].status, 'candidate', '高影响候选仍待审批');
+  assert.ok(index.entries['e-001'].history.some(h => h.fact === 'lzt 说他们要结婚了'), '重复证据仍进 history');
+
+  // 普通候选重复 → 照常自动晋升
+  const r2 = await d.deduplicateAndMerge(index, [{ fact: 'lzt 爱吃辣', entity: 'lzt', keywords: ['辣'], date: todayCN() }], {});
+  assert.equal(r2.promoted.length, 1, '普通候选重复 → 晋升');
+  assert.equal(index.entries['e-002'].status, 'active', '普通候选转 active');
+});
+
 test('tier4 normalizeEntry 读时兜底: 存量条目自动补齐 sources/revisions/confidence', () => {
   const idx = d.normalizeIndex({ entries: { 'e-001': { id: 'e-001', fact: '旧事实', status: 'active' } } });
   assert.deepEqual(idx.entries['e-001'].sources, [], '存量条目 sources 兜底为空数组');

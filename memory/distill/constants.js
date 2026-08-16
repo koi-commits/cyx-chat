@@ -95,6 +95,23 @@ const CANDIDATE_SHORT_FACT = 16;      // 实体未归类 + 事实短于此字数
 const CANDIDATE_AMBIGUOUS_MIN = 0.45; // 与现有 active 相似度落在此区间、既非清断重复(>0.6)也非清断矛盾 → 需要人判断
 const CANDIDATE_AMBIGUOUS_MAX = 0.6;
 
+// 高影响事实关键词（2026-08-16，步骤 4 追加）：命中即强制 candidate——**即使默认强表达自动晋升**。
+// 五类：健康 / 身份 / 住址 / 时间安排 / 长期承诺。宁可多收漏审，也不让一次误提炼在长期上下文放大。
+// 刻意不含日常高频词（答应/决定/考试/生病/吃药）——那会淹没审阅队列；与 STRONG_ASSERTION_WORDS 的重叠
+// （结婚/复合/分手/告白等生命周期级承诺）正是本规则的意义：强表达也先给 lzt 过目。
+const HIGH_IMPACT_KEYWORDS = [
+  // 健康
+  '过敏', '住院', '手术', '怀孕', '流产', '病史', '诊断', '疾病', '病历', '血压', '血糖', '抑郁症', '焦虑症', '骨折', '疫苗',
+  // 身份
+  '生日', '血型', '身份证', '户籍', '真名', '原名', '老家', '出生日期',
+  // 住址
+  '地址', '住址', '搬家', '换房', '租房', '门牌', '宿舍号',
+  // 时间安排
+  '高考', '开学', '报到', '面试', '报名',
+  // 长期承诺（生命周期级）
+  '结婚', '复合', '分手', '告白', '表白', '求婚', '订婚', '永远', '一辈子', '再也不会'
+];
+
 // === 关系重大事件关键词（触发即时 saga 更新）===
 const RELATIONSHIP_KEYWORDS = [
   '告白', '分手', '吵架', '冷战', '和好', '承诺', '约定', '见面',
@@ -165,7 +182,7 @@ module.exports = {
   SAGA_MAX_INPUT_EVENTS, SAGA_MIN_OUTPUT_LEN, SAGA_COVER_SHARED, SAGA_MIN_COVERED,
   HEALTH_CHECK_INTERVAL_DAYS, HEALTH_WINDOW_DAYS, HEALTH_MIN_FREQ,
   STRONG_ASSERTION_WORDS, KNOWN_ENTITIES, CANDIDATE_SHORT_FACT,
-  CANDIDATE_AMBIGUOUS_MIN, CANDIDATE_AMBIGUOUS_MAX,
+  CANDIDATE_AMBIGUOUS_MIN, CANDIDATE_AMBIGUOUS_MAX, HIGH_IMPACT_KEYWORDS,
   RELATIONSHIP_KEYWORDS, CANON_ENTITY_MAP, COUPLE_KEYWORDS, MILESTONE_KEYWORDS,
   CANON_AGREEMENT_NOUNS, CANON_COMPOUND_TOPICS, AGREEMENT_CHANGE_WORDS,
   PURE_RESTATE_MAX_LEN, AGREEMENT_NOUN_ALIAS, CONTENT_ANCHORS, PROPER_NOUN_ANCHORS,

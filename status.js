@@ -21,7 +21,12 @@ const path = require('path');
 
 // === 路径常量 ===
 const CYX_CHAT = __dirname;
-const PORTS = { llbot: 3001, filter: 3002, inject: 3003 };
+// 端口可 env 覆盖（CYX_STATUS_*_PORT）：默认生产三端口；隔离 filter 验证 / E2E 可指到测试端口
+const PORTS = {
+  llbot: Number(process.env.CYX_STATUS_LLBOT_PORT) || 3001,
+  filter: Number(process.env.CYX_STATUS_FILTER_PORT) || 3002,
+  inject: Number(process.env.CYX_STATUS_INJECT_PORT) || 3003,
+};
 const LLBOT_LOG_DIR = 'D:/LLBot/bin/llbot/data/logs';
 const CONVERSATION_LOG = "C:/Users/ko'i/.claude/projects/D--Claude-code/memory/时间线/cyx-conversation-log.md";
 const CHECKPOINT = path.join(CYX_CHAT, 'logs', 'watch-checkpoint.json');
@@ -166,13 +171,15 @@ async function probeLLBot() {
 
 async function probeFilter() {
   const health = await fetchJSON(`http://127.0.0.1:${PORTS.inject}/inject/health`);
+  const met = await fetchJSON(`http://127.0.0.1:${PORTS.inject}/metrics`);
   const tcpUp = await checkPort(PORTS.filter);
-  if (!health) return { reachable: false, tcpUp, ccAlive: null, llAlive: null, active: null, lastActivityAgeMs: null, metrics: null };
+  if (!health) return { reachable: false, tcpUp, ccAlive: null, llAlive: null, active: null, lastActivityAgeMs: null, metrics: null, outbound: null };
   return {
     reachable: true, tcpUp,
     ccAlive: health.ccAlive, llAlive: health.llAlive,
     active: health.active, lastActivityAgeMs: health.lastActivityAgeMs,
-    metrics: health.metrics || null,
+    metrics: met || null,
+    outbound: met ? { events: met.outboundEvents || [], counters: met.outbound || null } : null,
   };
 }
 
@@ -345,6 +352,45 @@ function fmtReview(r) {
   return '✅ 无待审批';
 }
 
+// 出站分级（M4.3.2，2026-08-16）：累计计数随进程重启归零且无时间分布，用事件时间戳环算
+// 「最近 1h / 24h」的错误数与送达数，并按失败跳点（上游离线/发送失败/编码失败/无回执）分解——
+// 让 status 从「知道有错误」升级成「知道错误在哪一跳」。
+const OUTBOUND_HOP_LABEL = {
+  upstream_offline: '上游离线',
+  send_failed: '发送失败',
+  encode_failed: '编码失败',
+  no_ack: '无回执',
+};
+
+function outboundWindows(ob) {
+  const now = NOW.getTime();
+  const H = 3600 * 1000, D = 24 * H;
+  const w = { err1h: 0, err24h: 0, del24h: 0, att24h: 0, hops: {} };
+  for (const e of ob.events) {
+    if (!e || typeof e.ts !== 'number' || now - e.ts > D) continue;
+    if (e.kind === 'error') {
+      w.err24h++;
+      if (now - e.ts < H) w.err1h++;
+      w.hops[e.hop] = (w.hops[e.hop] || 0) + 1;
+    } else if (e.kind === 'delivered') w.del24h++;
+    else if (e.kind === 'attempt') w.att24h++;
+  }
+  return w;
+}
+
+function fmtOutbound(ob) {
+  if (!ob || !Array.isArray(ob.events)) return '❓ /metrics 读不到';
+  const w = outboundWindows(ob);
+  const rate = w.att24h + w.del24h > 0 ? `${Math.round((w.del24h / (w.att24h + w.del24h)) * 100)}%` : '—';
+  let t = `1h err ${w.err1h} · 24h err ${w.err24h} · 24h确认率 ${rate}`;
+  if (w.err24h > 0) {
+    const hopStr = Object.entries(w.hops).map(([k, v]) => `${OUTBOUND_HOP_LABEL[k] || k}${v}`).join('/');
+    t += ` · ${hopStr}`;
+  }
+  if (ob.counters) t += ` · 累计 ${ob.counters.attempts}/${ob.counters.delivered}/${ob.counters.errors}`;
+  return t;
+}
+
 function buildRows(data) {
   const { llbot, filter, session, watch, sticker, review, physio } = data;
   const rows = [
@@ -353,6 +399,7 @@ function buildRows(data) {
         ? `✅ ${filter.ccAlive ? 'ccAlive' : 'ccAlive:❌'} · ${filter.llAlive ? 'llAlive' : 'llAlive:❌'} · 对话${filter.active ? '活跃' : '空闲'}${
             filter.lastActivityAgeMs == null ? '' : filter.lastActivityAgeMs > 365 * 24 * 3600 * 1000 ? ' · 无活动记录' : ` ${ageStr(filter.lastActivityAgeMs)}`}`
         : '❌ :3003 不通' },
+    { name: '出站', ok: filter.outbound ? outboundWindows(filter.outbound).err24h === 0 : false, text: fmtOutbound(filter.outbound) },
     { name: 'cyx 会话', ok: filter.ccAlive, text: fmtSession(filter.ccAlive, session) },
     { name: 'memory', ok: watch.alive, text: fmtWatch(watch) },
     { name: '记忆审批', ok: true, text: fmtReview(review) },

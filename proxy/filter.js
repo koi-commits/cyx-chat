@@ -248,6 +248,18 @@ const metrics = {
 function markDrop(rule) { metrics.drops.byRule[rule] = (metrics.drops.byRule[rule] || 0) + 1; }
 function markQueueDepth(kind, n) { if (n > metrics.queue[kind]) metrics.queue[kind] = n; }
 
+// 出站事件时间戳环（M4.3.2 分级，2026-08-16）：累计计数会随进程重启归零、且看不出时间分布，
+// 记录最近事件的 kind+hop 供 status 算「最近 1h/24h」与「错误在哪一跳」。
+//   kind: attempt（发出）/ delivered（LLBot 回执确认）/ error
+//   hop:  ok（成功路径） / upstream_offline（上游不在线→排队） / send_failed（LLBot 回执 retcode≠0）
+//         / encode_failed（构造异常 fail-closed） / no_ack（已发出但回执超时）
+const OUTBOUND_EVENTS_CAP = 200;
+const outboundEvents = [];
+function pushOutboundEvent(kind, hop) {
+  outboundEvents.push({ ts: Date.now(), kind, hop });
+  if (outboundEvents.length > OUTBOUND_EVENTS_CAP) outboundEvents.shift();
+}
+
 // pendingInject：一次进行中的 physio 注入往返（cyx 回复到达时改写目标送达主人；超时/结束后清空 → 迟到回复走原 drop）
 let pendingInject = null; // {active, targetUser, resolve, timer}
 
@@ -1640,6 +1652,7 @@ function processOutbound(raw, cc) {
     // 评价书 P0 #3：fail-open → fail-closed。出站消息构造（CQ 编码/贴纸注入等）抛异常时，
     // 绝不返回 raw 原文裸奔——工具调用/状态栏/内部内容会漏到 QQ。宁可丢这一条也不泄露。
     metrics.drops.encodeError++;
+    pushOutboundEvent('error', 'encode_failed'); // CQ 编码/贴纸构造异常 → 编码失败跳
     console.error(`[filter] 出站构造异常，fail-closed 丢弃: ${e?.message || e}`);
     return null;
   }
@@ -1721,7 +1734,7 @@ function cleanCareText(raw) {
 // M4.3.2 audit：返回真实送达回执——delivered = LLBot 回执 message_id>0 / attempt = 已发但回执超时 / error = 断线缓存
 let echoSeq = 0;
 const pendingEchoes = new Map(); // echo -> { resolve, timer }
-const ECHO_TIMEOUT_MS = 5000;     // 等 LLBot 回执的窗口（正常毫秒级返回）
+const ECHO_TIMEOUT_MS = Number(process.env.FILTER_ECHO_TIMEOUT_MS) || 5000; // 等 LLBot 回执的窗口（正常毫秒级返回；E2E 压小测 no_ack）
 
 function deliverToUser(text, userId) {
   return new Promise((resolve) => {
@@ -1733,15 +1746,19 @@ function deliverToUser(text, userId) {
         resolve,
         timer: setTimeout(() => {
           pendingEchoes.delete(echo);
+          metrics.outbound.errors++; // 与环一致（累计 与 事件 同源，2026-08-16）
+          pushOutboundEvent('error', 'no_ack'); // 已发出但回执超时 → 归 no_ack 跳
           resolve({ status: 'attempt', phase: 'attempt' });
         }, ECHO_TIMEOUT_MS),
       });
       metrics.outbound.attempts++;
+      pushOutboundEvent('attempt', 'ok');
       ll.send(JSON.stringify(msgObj));
     } else {
       if (outboundQueue.length < MAX_QUEUE) outboundQueue.push(JSON.stringify(msgObj));
       markQueueDepth('outboundDepthHighWater', outboundQueue.length);
       metrics.outbound.errors++;
+      pushOutboundEvent('error', 'upstream_offline'); // 上游 LLBot 不在线 → 进队列缓存
       resolve({ status: 'error', phase: 'error' });
     }
   });
@@ -1849,6 +1866,7 @@ const injectServer = http.createServer(async (req, res) => {
           inboundDepthHighWater: metrics.queue.inboundDepthHighWater,
         },
         outbound: metrics.outbound,
+        outboundEvents,
         inject: metrics.inject,
       }));
     } else if (req.method === 'GET' && url.pathname === '/inject/health') {
@@ -1912,8 +1930,8 @@ function connectUpstream() {
     try {
       const m = JSON.parse(raw);
       if (m && m.status && typeof m.retcode === 'number' && m.data && typeof m.data.message_id === 'number') {
-        if (m.retcode === 0 && m.data.message_id > 0) metrics.outbound.delivered++;
-        else metrics.outbound.errors++;
+        if (m.retcode === 0 && m.data.message_id > 0) { metrics.outbound.delivered++; pushOutboundEvent('delivered', 'ok'); }
+        else { metrics.outbound.errors++; pushOutboundEvent('error', 'send_failed'); } // LLBot 回执 retcode≠0 → QQ 发送失败
         if (m.echo && pendingEchoes.has(m.echo)) {
           const p = pendingEchoes.get(m.echo);
           pendingEchoes.delete(m.echo);
@@ -2070,11 +2088,11 @@ wss.on('connection', (newCC) => {
     }
     if (ll && ll.readyState === WebSocket.OPEN) {
       ll.send(processed);
-      if (outAction === 'send_private_msg' || outAction === 'send_group_msg') metrics.outbound.attempts++;
+      if (outAction === 'send_private_msg' || outAction === 'send_group_msg') { metrics.outbound.attempts++; pushOutboundEvent('attempt', 'ok'); }
     } else {
       if (outboundQueue.length < MAX_QUEUE) {
         outboundQueue.push(processed);
-        if (outAction === 'send_private_msg' || outAction === 'send_group_msg') metrics.outbound.errors++;
+        if (outAction === 'send_private_msg' || outAction === 'send_group_msg') { metrics.outbound.errors++; pushOutboundEvent('error', 'upstream_offline'); }
       }
       markQueueDepth('outboundDepthHighWater', outboundQueue.length);
     }
