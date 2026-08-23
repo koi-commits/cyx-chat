@@ -54,6 +54,14 @@ for /f "tokens=5" %%a in ('netstat -ano ^| findstr ":3002.*LISTENING"') do taskk
 :: 清理锁文件
 if exist "%USERPROFILE%\.cc-connect\.config.toml.lock" del /f "%USERPROFILE%\.cc-connect\.config.toml.lock" >nul 2>&1
 
+:: 清理 cc-connect 陈旧 api.sock（2026-08-23 根因：旧实例崩溃遗留 run/api.sock，
+:: 新实例把它当"已有实例在跑"启动即退出——只清 .config.toml.lock 不够，必须一并删）
+if exist "%USERPROFILE%\.cc-connect\run\api.sock" del /f "%USERPROFILE%\.cc-connect\run\api.sock" >nul 2>&1
+
+:: 清理残留 shutdown.flag（2026-08-23：stop.bat 写的 flag 若未被旧 watch 消费掉，新 watch 5 秒内扫到就优雅退出，
+:: 记忆管道静默全停。start.bat 必须先清，否则自己起的 watch 会中招）
+if exist "logs\shutdown.flag" del /f "logs\shutdown.flag" >nul 2>&1
+
 :: 写启动 lock
 if not exist "pids" mkdir pids
 echo started,%date% %time% > "pids\_startup.lock"
@@ -74,7 +82,18 @@ if exist "D:\LLBot\data\auth_token.txt" (
 )
 
 :: 从 bin/llbot 目录启动（DATA_DIR = path.resolve("data") 依赖 CWD）
-start "cyx-llbot" /min /d "D:\LLBot\bin\llbot" "D:\nodejs\node.exe" "D:\LLBot\bin\llbot\llbot.js"
+:: 2026-08-23 根治：llbot 直连 sign 服务（hosts 已 pin 真实 IP），不带本地代理 env。
+:: 否则 FlyingBird 代理挂时 sign 请求全被拒（08:00-13:39 全天登录失败循环根因）。
+:: 只对 llbot 生效，起完立即恢复，不影响后面 filter/cc-connect/watch。
+set "LLBOT_OLD_HTTP_PROXY=%HTTP_PROXY%"
+set "LLBOT_OLD_HTTPS_PROXY=%HTTPS_PROXY%"
+set "HTTP_PROXY="
+set "HTTPS_PROXY="
+:: --qq 指定 uin → getSpecifiedUin(argv) 恢复 qq-session-3981196346.json（2026-08-23：
+:: 不带 --qq 会走"全新扫码登录"，自动登录 quick-login 因 session 未加载报"请输入密码"）
+start "cyx-llbot" /min /d "D:\LLBot\bin\llbot" "D:\nodejs\node.exe" "D:\LLBot\bin\llbot\llbot.js" --qq 3981196346
+set "HTTP_PROXY=%LLBOT_OLD_HTTP_PROXY%"
+set "HTTPS_PROXY=%LLBOT_OLD_HTTPS_PROXY%"
 echo        cyx-llbot 已启动（qq-protocol 直连，auth_token 登录）
 
 :: 等 llbot.js 初始化

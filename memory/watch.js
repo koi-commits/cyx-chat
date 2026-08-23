@@ -701,6 +701,17 @@ function checkPort(port) {
   });
 }
 
+// 轮询端口直到就绪或超时（2026-08-23：autoLoginLLBot 确认真登录用）
+function waitForPort(port, timeoutMs) {
+  return new Promise((resolve) => {
+    const start = Date.now();
+    const timer = setInterval(async () => {
+      if (await checkPort(port)) { clearInterval(timer); resolve(true); return; }
+      if (Date.now() - start > timeoutMs) { clearInterval(timer); resolve(false); }
+    }, 2000);
+  });
+}
+
 function checkCCConnect() {
   try {
     const result = execSync('tasklist /fi "IMAGENAME eq cc-connect.exe" /fo csv /nh', {
@@ -757,8 +768,14 @@ function restartCCConnect() {
 
   console.log('[watch] 🔧 尝试拉起 cc-connect...');
   try {
+    // 2026-08-23 根治：先杀残留 cc-connect.exe（僵尸实例占着 .config.toml.lock/api.sock 会让新实例起不来）
+    try { execSync('taskkill /f /im cc-connect.exe', { timeout: 5000, stdio: 'ignore' }); } catch (e) { /* 本来就没在跑 */ }
     const lockFile = paths.ccConfigLock;
     try { if (fs.existsSync(lockFile)) fs.unlinkSync(lockFile); } catch (e) { /* ignore */ }
+    // 2026-08-23 根治：旧实例崩溃会遗留陈旧的 run/api.sock，新实例把它当"已有实例在跑"启动即退出
+    // （只清 .config.toml.lock 不够，start.bat 同样已补这条）
+    const apiSock = path.join(paths.home, '.cc-connect/run/api.sock');
+    try { if (fs.existsSync(apiSock)) fs.unlinkSync(apiSock); } catch (e) { /* ignore */ }
 
     // 补 deepseek 端点 + token 环境变量（2026-08-15）：cc-connect 内部 sdk/标题生成查询只读环境变量，
     // 而 settings.json（cc-switch 管）只管 claude.exe，故此处显式注入（与 start.bat 的 export-env.js 一致）
@@ -823,6 +840,18 @@ function killByPort(port) {
       }
     }
   } catch (e) { /* 端口已释放或 netstat 未命中 */ }
+}
+
+// 杀全部 LLBot 实例（按命令行匹配 llbot.js）。
+// 为什么不能只按 :3001 端口：LLBot 退登后 :3001 未监听，killByPort(:3001) 是空操作，
+// 旧实例残留 → 每次 sign 过期重启都泄漏一个进程 → 多实例抢 webui 端口（3080→3085），
+// quick-login 又写死 3080 打到最早卡死的实例上，登录永远起不来（2026-08-17 事故根因）。
+function killLLBotAll() {
+  try {
+    const psCmd = "Get-CimInstance Win32_Process | Where-Object { $_.Name -eq 'node.exe' -and $_.CommandLine -like '*llbot.js*' } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }";
+    execSync(`powershell -NoProfile -Command "${psCmd}"`, { timeout: 10000, stdio: 'ignore' });
+    console.log('[watch] 已杀全部 LLBot 实例（含退登态残留）');
+  } catch (e) { /* 无匹配进程/杀进程失败，不影响后续拉起 */ }
 }
 
 // 杀 cc-connect + 其 cyx 专用 claude 子进程（filter 重启后 cc-connect 不会自动重连，必须重建桥）
@@ -1058,6 +1087,21 @@ const AUTO_LOGIN_COOLDOWN = 2 * 60 * 1000;
 let lastAutoLoginAttempt = 0;
 const WEBUI_TOKEN_FILE = 'D:/LLBot/bin/llbot/data/webui_token.txt';
 
+// 探测当前 LLBot 实例的真实 webui 端口。
+// LLBot 检测到 3080 被占会自动 +1（3081/3082/...），写死 3080 会把 quick-login 打到旧实例上（2026-08-17 根因）。
+// 从最新日志的启动行解析；读不到（或只有旧的大日志）时回退 3080。
+function findWebuiPort() {
+  for (const entry of getRecentLogs(5)) {
+    try {
+      if (entry.stat.size > 512 * 1024) continue; // 大日志是旧实例的，跳过避免反复整读
+      const content = fs.readFileSync(entry.path, 'utf8');
+      const matches = [...content.matchAll(/Webui 服务器已启动 127\.0\.0\.1:(\d+)/g)];
+      if (matches.length) return Number(matches[matches.length - 1][1]);
+    } catch { /* 下一个日志 */ }
+  }
+  return 3080;
+}
+
 function getWebuiAuthHeader() {
   try {
     const token = fs.readFileSync(WEBUI_TOKEN_FILE, 'utf8').trim();
@@ -1104,20 +1148,29 @@ function httpPost(host, port, path, body) {
 async function autoLoginLLBot(retries, delayMs) {
   for (let i = 0; i < retries; i++) {
     await new Promise(r => setTimeout(r, delayMs));
+    // 每轮重探端口：新实例启动初期日志可能还没有 webui 行，且端口可能被旧实例占着
+    const webuiPort = findWebuiPort();
     try {
-      const result = await httpPost('127.0.0.1', 3080, '/api/quick-login',
+      const result = await httpPost('127.0.0.1', webuiPort, '/api/quick-login',
         JSON.stringify({ uin: qq.cyx }));
       const data = JSON.parse(result);
       if (data.success) {
-        console.log(`[watch] ✅ LLBot 自动登录成功`);
-        return true;
+        // 2026-08-23 根治：quick-login 的 success 只是"请求已发起"，不代表真登录成功
+        // （2026-08-17 事故假阳性：sign 服务挂了也报"自动登录成功"）。
+        // 轮询 OneBot :3001 确认真登录，sign 服务有问题时如实上报。
+        const ready = await waitForPort(ports.llbot, 25 * 1000);
+        if (ready) {
+          console.log(`[watch] ✅ LLBot 登录成功，OneBot :${ports.llbot} 就绪`);
+          return true;
+        }
+        console.log(`[watch] ⚠️ quick-login 已发起但 OneBot :${ports.llbot} 未就绪（sign 服务问题?），重试中...`);
       }
       if (i % 5 === 4) {
         console.log(`[watch] LLBot quick-login 返回: ${result.slice(0, 100)} (${(i + 1) * delayMs / 1000}s)`);
       }
     } catch (e) {
       if (i % 5 === 4) {
-        console.log(`[watch] 等待 LLBot WebUI :3080 就绪... (${(i + 1) * delayMs / 1000}s)`);
+        console.log(`[watch] 等待 LLBot WebUI :${webuiPort} 就绪... (${(i + 1) * delayMs / 1000}s)`);
       }
     }
   }
@@ -1132,14 +1185,21 @@ async function restartLLBot() {
   const now = new Date().toLocaleString('zh-CN', { timeZone: 'Asia/Shanghai' });
   console.log('[watch] 🔧 === 开始重启 LLBot (sign 过期) ===');
 
-  killByPort(ports.llbot);
+  // 按进程身份杀全部 LLBot（不只按 :3001 端口——退登态 :3001 未监听，killByPort 是空操作）
+  killLLBotAll();
 
   await new Promise(r => setTimeout(r, 3000));
 
-  const child = spawn('D:/nodejs/node.exe', ['D:/LLBot/bin/llbot/llbot.js'], {
+  const child = spawn('D:/nodejs/node.exe', ['D:/LLBot/bin/llbot/llbot.js', '--qq', qq.cyx], {
     detached: true,
     stdio: 'ignore',
-    cwd: 'D:/LLBot/bin/llbot'
+    cwd: 'D:/LLBot/bin/llbot',
+    // 2026-08-23 根治：llbot 直连 sign 服务（hosts 已 pin 真实 IP），
+    // 不带本地代理 env（HTTPS_PROXY=127.0.0.1:7892）→ FlyingBird 代理挂时登录不掉线
+    // （08:00-13:39 全天事故根因：代理挂了 → sign 走代理被拒 → 登录失败循环）
+    // --qq 指定 uin → getSpecifiedUin(argv) 恢复 qq-session-3981196346.json（2026-08-23：
+    //   不带 --qq 会走"全新扫码登录"，quick-login 因 session 未加载报"请输入密码"）
+    env: { ...process.env, HTTP_PROXY: '', HTTPS_PROXY: '' }
   });
   child.unref();
   console.log('[watch] LLBot 进程已启动，等待 WebUI 就绪...');
@@ -1155,7 +1215,7 @@ async function restartLLBot() {
 async function healthCheck() {
   healthCheckCount++;
   const onebot = await checkPort(ports.llbot);
-  const webui = await checkPort(3080);
+  const webui = await checkPort(findWebuiPort());
   const filter = await checkPort(ports.filter);
   const ccconnect = checkCCConnect();
   const claudeCode = checkClaudeCode();
