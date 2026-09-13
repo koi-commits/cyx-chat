@@ -7,6 +7,9 @@ const net = require('net');
 const http = require('http');
 const { spawn, execSync } = require('child_process');
 const { isDistillRunning: isDistillRunningByPid } = require('./distill-liveness');
+const { judgeLoginState, describeLoginState, readSessionUins, LOOP_THRESHOLD } = require('./llbot-login-state');
+// 死会话/停在扫码页的判据在 dead-session-detect.js（2026-09-13 外置）—— 回归测试 require 的是同一份
+const { scanDeadSession, scanQrWait, quarantineSession, DEFAULT_DATA_DIR: LLBOT_DATA_DIR } = require('./dead-session-detect');
 const { qq, paths, ports } = require('../config/identity');
 
 // === 单实例锁 ===
@@ -932,6 +935,25 @@ const STUCK_RESTART_COOLDOWN = 5 * 60 * 1000;
 let lastStuckRestart = 0;
 let lastSessionId = null;
 let lastSessionStart = 0;
+// 2026-09-03 死锁熔断：同一消息连续卡死重启达到 STUCK_RESTART_LIMIT 次 → 停止回放，避免无限重触发同一个坏 turn
+const STUCK_RESTART_LIMIT = 3;
+let stuckRestartKey = null;
+let stuckRestartCount = 0;
+
+// 读取对话日志末尾最新一条真实 lzt 消息（死锁回放时用它，而不是会话台账里卡住的那条旧消息）。
+// 2026-09-03：watch 原来直接回放 last.content，常是 lzt 最早那句"好的，查吧"，重触发同一个坏 turn；
+// 改为回放最新 lzt 提问，恢复后 cyx 回答的才是 lzt 真正在等的上一句。
+function readNewestLztMsg() {
+  try {
+    if (!fs.existsSync(CONV_LOG)) return null;
+    const lines = fs.readFileSync(CONV_LOG, 'utf8').split(/\r?\n/);
+    for (let i = lines.length - 1; i >= 0; i--) {
+      const m = lines[i].match(/\*\*lzt\*\*\s*:\s*(.+)$/);
+      if (m && m[1] && m[1].trim()) return m[1].trim();
+    }
+  } catch {}
+  return null;
+}
 
 function checkStuckSession() {
   if (Date.now() - lastStuckRestart < STUCK_RESTART_COOLDOWN) return false;
@@ -976,6 +998,10 @@ function checkStuckSession() {
     if (elapsed < STUCK_TIMEOUT_MS) return false;
 
     lastStuckRestart = Date.now();
+    // 2026-09-03 熔断计数：判断是否同一条消息反复卡死
+    const contentKey = String(last.content || '').trim();
+    if (contentKey === stuckRestartKey) stuckRestartCount++;
+    else { stuckRestartKey = contentKey; stuckRestartCount = 1; }
     const mins = Math.round(elapsed / 60000);
     const preview = String(last.content || '').slice(0, 40);
     const now = new Date().toLocaleString('zh-CN', { timeZone: 'Asia/Shanghai' });
@@ -1008,9 +1034,19 @@ function checkStuckSession() {
     } catch {}
 
     setTimeout(() => restartCCConnect(), 2000);
-    // 卡死恢复后把未回复的 lzt 消息回投给 cyx（等 cc-connect + 新 claude 就绪后由 filter.js 投递）
-    const stuckContent = last.content;
-    setTimeout(() => replayStuckMessage(stuckContent), 8000);
+    // 卡死恢复后把"最新一条真实 lzt 消息"回投给 cyx（2026-09-03 修复：不再回放台账里卡住的那条旧消息）。
+    // readNewestLztMsg() 从对话日志取最新 lzt 提问；取不到则回退到台账 last.content。
+    const newestLzt = readNewestLztMsg();
+    const replayContent = newestLzt || (typeof last.content === 'string' ? last.content : null);
+    if (stuckRestartCount >= STUCK_RESTART_LIMIT) {
+      // 熔断：同一消息连卡 STUCK_RESTART_LIMIT 次，重试无效（坏 turn / 坏上下文），停止回放，避免无限重启空转。
+      // cyx 保持健康待机，等 lzt 下一条新消息自然驱动回复。
+      try {
+        fs.appendFileSync(HEALTH_LOG, `[${now}] ⚠️ 死锁熔断 — "${preview}" 连续 ${stuckRestartCount} 次卡死，停止回放（等 lzt 新消息驱动）\n`);
+      } catch {}
+    } else if (replayContent) {
+      setTimeout(() => replayStuckMessage(replayContent), 8000);
+    }
     return true;
   } catch (e) { return false; }
 }
@@ -1025,6 +1061,34 @@ const SIGN_ERROR_PATTERNS = [
   /\[E\] sign \[Sign\/error\]/,
   /\[SignToken\] acquire failed/,
   /Saved session expired.*sign failed/,
+];
+
+// 2026-09-04 加固：LLBot 登出后卡在"重新登录"循环（反复打 sign 未初始化 / 获取登录二维码失败 /
+// sign failed for wtlogin），这些不匹配上面的 sign 过期 pattern——靠 quick-login 清不掉，
+// 必须整进程重启。正常启动暖机也会零星打 1-3 条，故用数量阈值区分：窗口内 ≥SIGN_WEDGE_THRESHOLD 条才算真卡死。
+const SIGN_WEDGE_PATTERNS = [
+  /sign 未初始化/,
+  /获取登录二维码失败/,
+  /sign failed for wtlogin/,
+];
+const SIGN_WEDGE_THRESHOLD = 5;
+const SIGN_WEDGE_WINDOW_MS = 5 * 60 * 1000;
+
+// 2026-09-12 白重启修复：光数「5 分钟内 ≥5 条噪声」分不出**真卡死**和**sign 初始化慢**。
+//   当天 08:08:31~08:09:13 那 42 秒里 api-auth.luckylillia.com 的 TLS 连续失败
+//   （`tls handshake eof` / `peer closed connection without sending TLS close_notify`），
+//   LLBot 每秒刷一对「sign 未初始化 / 获取登录二维码失败」共 50+ 条 → 数够了 → 08:09:37
+//   杀掉重启；可 08:09:13 一条 `[SignToken] acquired` 就已经自愈（会话本来就恢复成功），
+//   **白杀了一个健康进程**。09-11 那条笔记预言过要补这个门限，今天正是那一天。
+//   判据：噪声之后若已有「登录路走通」的进展，说明它自己走出来了 → 不重启。
+//   ⚠️ 只认**登录路上**的成功信号（sign 拿到 token / 登录成功）——`OneBot WS server started`
+//   与 `meta_event` **不能用**：09-12 被顶号事故实证，协议层会话已死时适配器照样起、
+//   meta_event 照推，拿它们当"进展"会把真故障一起压掉。
+//   写法与 llbot-login-state.js「只数最后一条 Login successful **之后**的重试」同源：
+//   不看历史累积了多少条，看**此刻还在不在里面**。
+const SIGN_PROGRESS_PATTERNS = [
+  /\[SignToken\] acquired/,
+  /Login successful!/,
 ];
 
 function getRecentLogs(count) {
@@ -1048,6 +1112,16 @@ function checkSignExpiry() {
   if (recentLogs.length === 0) return false;
 
   const now = Date.now();
+  let wedgeCount = 0;
+  let lastWedgeT = 0;      // 最后一条 sign 噪声的时刻
+  let lastProgressT = 0;   // 最后一条「登录路走通」的时刻（见 SIGN_PROGRESS_PATTERNS）
+
+  // 2026-09-11：sign 报错只认「当前这个 LLBot 进程」写下的。getRecentLogs(3) 会连**已被替换掉的**
+  //   旧进程日志一并扫进来——那上面的报错多半早已被消费并恢复，拿它判定会重复触发一次重启。
+  //   实证：22:01:18 那行 [E] sign 报错触发了 22:01:36 的重启；22:04:19 新起的 watch.js 又从
+  //   21-57-36.log（属 22:01:41 就被杀掉的进程）扫到同一行，距今 3 分 01 秒 < 5 分钟窗口 → 白重启一次。
+  //   门限 = 最新那份日志的 birthtime（实测 NTFS 上可用，且 == 文件名里的进程启动时刻）。
+  const llbotStartMs = recentLogs[0].stat.birthtimeMs || 0;
 
   for (const logEntry of recentLogs) {
     try {
@@ -1068,7 +1142,9 @@ function checkSignExpiry() {
             const timeMatch = line.match(/^(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2})/);
             if (timeMatch) {
               const logTime = new Date(timeMatch[1]).getTime();
-              if (now - logTime < SIGN_ERROR_WINDOW_MS) {
+              // logTime >= llbotStartMs：丢掉上一个 LLBot 进程留下的历史报错（见上方注释）。
+              // birthtimeMs 取不到时退化为 0 = 不做门限，绝不会误吞当前进程的证据。
+              if (now - logTime < SIGN_ERROR_WINDOW_MS && logTime >= llbotStartMs) {
                 console.log(`[watch] 🔴 检测到 sign 过期: ${line.trim().slice(0, 130)}`);
                 return true;
               }
@@ -1076,10 +1152,162 @@ function checkSignExpiry() {
           }
         }
       }
+
+      // 2026-09-04 加固：登出循环计数，卡死登出也能触发整进程重启（quick-login 清不掉）
+      for (const line of lines) {
+        const timeMatch = line.match(/^(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2})/);
+        if (!timeMatch) continue;
+        const logTime = new Date(timeMatch[1]).getTime();
+        // 与上面 SIGN_ERROR 同一道门限：别吃已被替换掉的旧进程写下的噪声（2026-09-11）。
+        if (logTime < llbotStartMs) continue;
+        // 未来的行不算：生产里恒成立，但（a）NTP 把时钟往回拨一次，已写下的行会全成"未来"而被计入 →
+        // 假告警；（b）回看历史时刻做回归测试时，那一刻**之后**才写的行会被算进来 → 假阴性。
+        if (logTime > now) continue;
+        if (now - logTime > SIGN_WEDGE_WINDOW_MS) continue;
+
+        if (SIGN_PROGRESS_PATTERNS.some(p => p.test(line))) {
+          lastProgressT = Math.max(lastProgressT, logTime);
+          continue;
+        }
+        for (const wp of SIGN_WEDGE_PATTERNS) {
+          if (wp.test(line)) { wedgeCount++; lastWedgeT = Math.max(lastWedgeT, logTime); break; }
+        }
+      }
     } catch (e) { /* 文件被轮转/锁 */ }
   }
 
+  if (wedgeCount >= SIGN_WEDGE_THRESHOLD) {
+    // 「最后一条噪声之后已有进展」= 已经自己走出来了（2026-09-12 白重启，见 SIGN_PROGRESS_PATTERNS）。
+    if (lastProgressT > lastWedgeT) {
+      console.log(`[watch] ⏳ LLBot 启动暖机噪声 ${wedgeCount} 条，但最后一次 sign 报错之后已自愈 — 不重启`);
+      return false;
+    }
+    console.log(`[watch] 🔴 检测到 LLBot 卡在登出循环 (${wedgeCount} 条，最后一条 ${new Date(lastWedgeT).toLocaleString('zh-CN', { timeZone: 'Asia/Shanghai' })}) — 触发整进程重启`);
+    return true;
+  }
+
   return false;
+}
+
+// === 死会话检测（2026-09-10；判据 2026-09-13 外置到 dead-session-detect.js）===
+// QQ 服务端作废本地会话（qq-session-<uin>.json）时，LLBot 每次启动都拿它去 restore，被回
+//   retCode=-10003「身份验证失败，请你重新登录」→ 掉进 QR 分支，一直重出二维码等人扫。
+// 区别于 sign 过期 / 登出循环：**quick-login 无源可恢复，只能人工扫码**，重启一百次也没用。
+// 处置：把死会话改名 .dead-<日期>（保留不删，可回滚）→ llbot 下次启动直走干净 QR。
+//
+// 判据（阈值/进程门/三条同现/无时间窗口的理由）全在 dead-session-detect.js —— 那里也是回归测试
+//   require 的那一份。这里只管「拿到判定 → 该喊的喊 → 改名 → 交给调用方重启」。
+// ⚠️ 2026-09-13 两处旧洞（都在判据里，已随之修掉）：
+//   ① 阈值 3 —— LLBot 每次启动只写一条 -10003，得等被重启三次才凑够，实测迟 ~27 分钟才触发；
+//   ② 没有「只看当前 LLBot 进程」的门 —— 旧进程的报错会被重复消费。
+// 这里新增的一件：**命中时弹桌面气泡**。以前这条路径是哑的（只有 console + health.log），
+//   于是"会话被作废、正等着人扫码"全靠人自己发现 cyx 不回消息才暴露 —— 而它恰恰是自动恢复
+//   不了的一类，最该第一时间喊人。气泡与登录态告警共用 30 分钟节流（见 alertNeedScan）。
+// 历史：2026-08-25 首次踩到（人工改名修复）、09-10 复发（间隔约 2~4 周）故自动化、09-13 三次踩到。
+let lastDeadSessionHandledAt = 0;
+
+// 返回 'handled' = 已处理死会话、调用方应重启 llbot；false = 未命中
+function checkDeadSession() {
+  if (Date.now() - lastDeadSessionHandledAt < SIGN_CHECK_COOLDOWN) return false;
+
+  const r = scanDeadSession();
+  if (!r.dead) return false;
+
+  lastDeadSessionHandledAt = Date.now();
+  const { note } = quarantineSession({ uin: qq.cyx });
+  const at = new Date(r.hitAt).toLocaleString('zh-CN', { timeZone: 'Asia/Shanghai' });
+
+  console.log(`[watch] 🔴 检测到死会话 (${r.hits} 条 -10003，最早 ${at}) — ${note}，将重启 LLBot 走干净扫码`);
+  alertNeedScan(`cyx 的登录会话已被 QQ 作废（${at} · ${note}）`);
+  return 'handled';
+}
+
+// === LLBot 登录态（三态：绿/黄/红）===
+// 判据在 llbot-login-state.js，与 status.js 共用同一份 —— 这里只管「拿到判定 + 该喊的喊」。
+// 2026-09-11 事故：cyx 号在手机端登录 → QQ 下发 [Kick] code=1001「异地登录顶号」→ 协议层断开。
+//   LLBot 之后每 5 秒重试 `Specified login uin: <uin>, will try qq-session-<uin>.json`，永远失败
+//   （会话已被服务端作废），只能人工扫码。
+// ⚠️ 这时**两个监控都报假绿**：OneBot 适配器仍占着 :3001（watch 的 checkPort 通过），且照常每 3s
+//   推 meta_event（status.js 的心跳判据通过）。实证：23:28:34 被顶号，23:31:07 health.log 仍写
+//   「心跳 #80 — 正常」——监控自始至终没发现，是人发现 cyx 不回消息才暴露。
+// 处置：**只告警，不重启、不改名**——quick-login 对已被顶掉的会话无源可恢复，而 session 文件本身
+//   可能还有救（手机端登出后或可复用），改名会把它毁掉。
+const LOGIN_ALERT_COOLDOWN = 30 * 60 * 1000; // 每半小时最多喊一次，别刷屏
+let lastLoginAlertAt = 0;
+let lastLoginState = null;   // null = 尚未判过，启动后第一次必定记一行（让人一眼看出登录态）
+
+// 2026-09-12：启动宽限期。watch.js 一起来就同步做第一次判定（见文件末尾的 `healthCheck();`），
+//   而那一刻 llbot 才刚被 start.bat 拉起，还要 ~50~70 秒才把 :3001 打开（得先等 sign 初始化、
+//   再走完会话恢复）→ 判红 → health.log 每次开机都留一条 `🔴 LLBot 登录态: :3001 端口不通`，
+//   读起来像故障，其实只是**还没起完**（实证：08:08:37 判红，:3001 到 08:09:13 才 listening）。
+//   宽限期内端口没开只当「启动中」：不判红、不写 ❌、不进心跳异常，但**照样记一行**——
+//   「启动后一眼看见登录态」的原意保留，只是不再说成故障。
+//   基准取 llbot 自己那份日志的 birthtime（== 进程启动时刻，2026-09-11 实测 NTFS 上即文件名里的时刻），
+//   取不到才退回 watch 的启动时刻。
+const LLBOT_STARTUP_GRACE_MS = 120 * 1000;
+const WATCH_STARTED_AT = Date.now();
+function llbotBootAgeMs() {
+  const logs = getRecentLogs(1);
+  const bt = logs.length ? (logs[0].stat.birthtimeMs || 0) : 0;
+  return Date.now() - (bt || WATCH_STARTED_AT);
+}
+
+// 判据全部委托给 llbot-login-state.js —— **status.js 用的是同一份**。
+// 原先两边各写各的（watch 裸 TCP 探 :3001、status 看心跳），被顶号时同时失效、同时报假绿。
+// 告警**不在这里喊**（2026-09-13 移出）：该不该喊取决于「是不是刚重启完、还在宽限期内」，
+//   而那要等 healthCheck 把 booting 算出来才知道（见那边）。
+async function checkLoginState() {
+  return judgeLoginState({ port: ports.llbot, expectedUin: qq.cyx });
+}
+
+// Windows 气泡通知。watch.js 由 start.bat 的 cmd 窗口拉起、自己没有 UI，故走 PowerShell 的
+// NotifyIcon（不依赖 BurntToast，也不写临时文件）。失败只记一行 console，绝不影响主循环。
+function notifyDesktop(title, body) {
+  const q = s => String(s).replace(/'/g, "''");
+  const ps = 'Add-Type -AssemblyName System.Windows.Forms;' +
+    'Add-Type -AssemblyName System.Drawing;' +
+    '$n=New-Object System.Windows.Forms.NotifyIcon;' +
+    '$n.Icon=[System.Drawing.SystemIcons]::Warning;$n.Visible=$true;' +
+    `$n.ShowBalloonTip(20000,'${q(title)}','${q(body)}',[System.Windows.Forms.ToolTipIcon]::Warning);` +
+    'Start-Sleep -Seconds 25;$n.Dispose()';
+  try {
+    // windowsHide 必加：detached 的 powershell 在 Windows 上会弹一个控制台窗口，
+    // 而告警本来就是"要人看见"，弹黑框只会让人以为是脚本崩了。
+    spawn('powershell', ['-NoProfile', '-Command', ps],
+      { stdio: 'ignore', detached: true, windowsHide: true }).unref();
+  } catch (e) {
+    console.log(`[watch] (桌面通知失败: ${e.message})`);
+  }
+}
+
+// 需要人动手时的**唯一出口**：桌面气泡 + 一行 console。
+// 账不在这里记（登录态变化、restartLLBot 各自已写 health.log），这里只管"喊人"，免得同一件事记两遍。
+// 节流是共享的：同一次事故只弹一个气泡 —— 例如死会话那条已经弹过，紧随其后的登录态红就不再弹。
+function alertNeedScan(why) {
+  const msg = `${why} → 需人工扫码（手机 QQ 用 cyx 3981196346 确认，确认框须显示绘梨衣；扫完切回 lzt 2677900455）`;
+  console.log(`[watch] 🔴 ${msg}`);
+  if (Date.now() - lastLoginAlertAt < LOGIN_ALERT_COOLDOWN) return false;
+  lastLoginAlertAt = Date.now();
+  notifyDesktop('cyx 掉线了，需要扫码', msg);
+  return true;
+}
+
+// 判红时给人看的那句话 —— 把**证据**说清楚：这几类的动作相同（去扫码），原因却完全不同，
+// 事后回看、以及判断"要不要现在爬起来"全靠这一行。
+//   ① 重试循环   → 被顶号/会话作废（有 [Kick] 就带上）
+//   ② 停在扫码页 → llbot 出过码、之后再没登录成功，:3001 自然不通（09-13 的实际情形）
+//   ③ 其余（端口一直不通 / 登错号）→ 直接说判据给的 reason
+function loginTroubleReason(info, qr) {
+  if (info.retries >= LOOP_THRESHOLD) {
+    const why = info.kick
+      ? `[Kick] code=${info.kick.code}${info.kick.reason ? `（${info.kick.reason}）` : ''}`
+      : '原因未知（日志里没有 [Kick]）';
+    return `协议层登不上：${info.retries} 次重试未成功 · ${why}`;
+  }
+  if (qr && qr.waiting) {
+    return `LLBot 停在扫码页等着（最后一张码 ${qr.qrAgeS}s 前出的，之后没有登录成功）：${info.reason}`;
+  }
+  return `LLBot 登录态异常：${info.reason}`;
 }
 
 // === LLBot 自动登录 ===
@@ -1145,6 +1373,18 @@ function httpPost(host, port, path, body) {
   });
 }
 
+// quick-login 只能"恢复"**本地还留着会话文件**的号：LLBot 的 quickLogin(uin) → loadSession(uin)，
+//   取不到 qq-session-<uin>.json 就直接 throw（"session 已失效(可能换了机器或加密 key 变了), 请扫码重新登录"），
+//   连登录流程都走不到。
+// 所以没有会话文件时调它 = 20 次注定失败的请求（2026-09-13 实测：每 3 秒一次、两分钟一轮、
+//   每小时约 600 次全打在同一个号上；webui_access.log 15:28–15:32 全是 POST /api/quick-login）。
+//   更要命的是那几分钟里 LLBot 一直在重出二维码 —— 正拿着手机扫的人每两分钟就被换一张码。
+// 会话目录读不到（null）时保守放行：那是"不知道"，不是"没有"，别把唯一可能自动救活的路堵死。
+function hasRestorableSession() {
+  const sessions = readSessionUins(LLBOT_DATA_DIR);
+  return sessions === null || sessions.some(s => s.uin === String(qq.cyx));
+}
+
 async function autoLoginLLBot(retries, delayMs) {
   for (let i = 0; i < retries; i++) {
     await new Promise(r => setTimeout(r, delayMs));
@@ -1154,6 +1394,15 @@ async function autoLoginLLBot(retries, delayMs) {
       const result = await httpPost('127.0.0.1', webuiPort, '/api/quick-login',
         JSON.stringify({ uin: qq.cyx }));
       const data = JSON.parse(result);
+      // 2026-09-11：LLBot WebUI 的 authMiddleware 对所有 /api/* 生效，X-Webui-Token 错
+      //   累计 4 次即锁 1 小时（残留的 WebUI 标签页拿旧 token 连打 /api/config 就能触发）。
+      //   锁定期间 quick-login 一律 403，body 为 {success:false, locked:true, remainingMinutes:N}。
+      //   继续重试 20 次是纯空转（实测刷满 60s）且解不开锁 → 直接放弃本轮，如实上报需人工。
+      //   ⚠️ 判据只认 locked 字段：日志里的「账户锁定中」是 logAccess 文案，不在响应体里。
+      if (data && data.locked) {
+        console.log(`[watch] ⚠️ LLBot WebUI 账户已锁定（剩余 ${data.remainingMinutes} 分钟），quick-login 无法进行 → 放弃本轮`);
+        return false;
+      }
       if (data.success) {
         // 2026-08-23 根治：quick-login 的 success 只是"请求已发起"，不代表真登录成功
         // （2026-08-17 事故假阳性：sign 服务挂了也报"自动登录成功"）。
@@ -1178,12 +1427,13 @@ async function autoLoginLLBot(retries, delayMs) {
   return false;
 }
 
-async function restartLLBot() {
+async function restartLLBot(reason = 'sign') {
   if (Date.now() - lastSignRestart < SIGN_CHECK_COOLDOWN) return;
   lastSignRestart = Date.now();
 
+  const isDeadSession = reason === 'dead-session';
   const now = new Date().toLocaleString('zh-CN', { timeZone: 'Asia/Shanghai' });
-  console.log('[watch] 🔧 === 开始重启 LLBot (sign 过期) ===');
+  console.log(`[watch] 🔧 === 开始重启 LLBot (${isDeadSession ? '死会话，需手动扫码' : 'sign 过期'}) ===`);
 
   // 按进程身份杀全部 LLBot（不只按 :3001 端口——退登态 :3001 未监听，killByPort 是空操作）
   killLLBotAll();
@@ -1194,40 +1444,103 @@ async function restartLLBot() {
     detached: true,
     stdio: 'ignore',
     cwd: 'D:/LLBot/bin/llbot',
-    // 2026-08-23 根治：llbot 直连 sign 服务（hosts 已 pin 真实 IP），
-    // 不带本地代理 env（HTTPS_PROXY=127.0.0.1:7892）→ FlyingBird 代理挂时登录不掉线
-    // （08:00-13:39 全天事故根因：代理挂了 → sign 走代理被拒 → 登录失败循环）
-    // --qq 指定 uin → getSpecifiedUin(argv) 恢复 qq-session-3981196346.json（2026-08-23：
-    //   不带 --qq 会走"全新扫码登录"，quick-login 因 session 未加载报"请输入密码"）
-    env: { ...process.env, HTTP_PROXY: '', HTTPS_PROXY: '' }
+    // 2026-09-04 晚：HTTP(S)_PROXY 从飞鸟 :7892 切到 Flybit/Clash Verge :7897——飞鸟晚高峰 TLS 上游持续
+    //   schannel 握手失败（实测走 :7892 的 sign 请求 TLS fail、走 :7897 成功 HTTP 404、直连也稳定）。sign 域名
+    //   api-auth.luckylillia.com 仍走 NO_PROXY 直连（当晚 load-bearing 路径，cyx 顶住飞鸟挂掉靠它）。注意：早前
+    //   注释误称「已 hosts pin 104.21.75.32」——实际 hosts 无此条目，直连靠正常 DNS。
+    // 2026-08-25 历史：sign 曾走本地代理 :7892（那阵子 sign 直连报 CRYPT_E_REVOCATION_OFFLINE）；QQ 协议直连不被 TUN 劫持。
+    // 2026-08-23 历史：spawn 必须带 --qq 3981196346（getSpecifiedUin 恢复 qq-session），否则走全新扫码登录、quick-login 报"请输入密码"。
+    env: { ...process.env, HTTP_PROXY: 'http://127.0.0.1:7897', HTTPS_PROXY: 'http://127.0.0.1:7897', NO_PROXY: 'localhost,127.0.0.1,::1,api-auth.luckylillia.com' }
   });
   child.unref();
   console.log('[watch] LLBot 进程已启动，等待 WebUI 就绪...');
 
-  const loginOk = await autoLoginLLBot(20, 3000);
+  // 没有会话文件就别打 quick-login（见 hasRestorableSession）：注定失败，还白换码。
+  // 死会话正是这一种——上面 checkDeadSession 已经把文件改名成 .dead-<日期> 了。
+  const canRestore = hasRestorableSession();
+  if (!canRestore) {
+    console.log('[watch] ⏭ 跳过 quick-login：本地没有可恢复的会话文件（qq-session-<uin>.json 不在），只能人工扫码');
+  }
+  const loginOk = canRestore ? await autoLoginLLBot(20, 3000) : false;
 
-  const status = loginOk ? '自动登录成功' : '自动登录超时需手动';
-  writeHealthLog(`[${now}] 🔴 Sign过期自动重启 → ${status}\n`);
+  // 三种结局分开写：quick-login 无源可恢复时扫码是唯一出路，不能含糊成"自动登录超时"
+  const status = loginOk
+    ? '自动登录成功'
+    : (!canRestore
+      ? '需手动扫码登录（本地无可恢复会话，quick-login 无从下手）'
+      : isDeadSession ? '需手动扫码登录（会话已作废，quick-login 无法恢复）' : '自动登录超时需手动');
+  writeHealthLog(`[${now}] ${isDeadSession ? '🔴 会话已被服务器作废' : '🔴 Sign过期自动重启'} → ${status}\n`);
+
+  // 无源可恢复 = "只能人工扫码"的一类，同样喊人（气泡与死会话那条共用节流，同一次事故仍只弹一个）
+  if (!loginOk && !canRestore) {
+    alertNeedScan(`LLBot 重启后仍登不上（${isDeadSession ? '会话已被 QQ 作废' : '本地无可恢复会话'}）`);
+  }
 
   console.log(`[watch] 🔧 === LLBot 重启完成 (登录: ${loginOk ? '✅ 自动' : '⚠️ 需手动'}) ===`);
 }
 
 async function healthCheck() {
   healthCheckCount++;
-  const onebot = await checkPort(ports.llbot);
+  // 登录态走共用判据：`:3001` 端口通 ≠ QQ 登录着——被顶号后 OneBot 适配器仍占着端口，
+  // 裸 TCP 探测照样通过（2026-09-12 假绿的机制之一）。判据在 llbot-login-state.js，与 status.js 共用。
+  const login = await checkLoginState();
+  // 启动宽限：端口不通这一种红，在 llbot 还没起完时降级成「启动中」——见 llbotBootAgeMs 注释。
+  // 只摘这一种：登错号 / 重试循环那些红是「起来了但不对」，与起没起无关，照旧判红。
+  // 2026-09-13 补 `restarting`：watch 自己重启 llbot 时，「杀旧进程 → 新进程写下第一份日志」之间
+  //   有约 4~6 秒是"端口不通、而最新日志还是旧进程那份"——光看 llbotBootAgeMs() 会算成"起了很久
+  //   却不通"→ 判红 → 在重启窗口里弹一个假气泡（每次重启约 7% 概率撞上）。刚重启过就一样算启动中。
+  const restarting = Date.now() - lastSignRestart < LLBOT_STARTUP_GRACE_MS;
+  const booting = login.state === 'red' && !login.portUp && (restarting || llbotBootAgeMs() < LLBOT_STARTUP_GRACE_MS);
+  const loginKey = booting ? 'booting' : login.state;
+  const onebotPort = login.portUp;   // 端口单留一份给下面的自动登录门——那是"进程起没起"，与"登录没登录"是两件事
   const webui = await checkPort(findWebuiPort());
   const filter = await checkPort(ports.filter);
   const ccconnect = checkCCConnect();
   const claudeCode = checkClaudeCode();
 
-  if (checkSignExpiry()) {
-    restartLLBot();
+  // 死会话优先于 sign 过期判定：会话被服务器作废时也会零星打 sign 类报错，别被带偏去走 quick-login
+  if (checkDeadSession()) {
+    restartLLBot('dead-session');
+  } else if (checkSignExpiry()) {
+    restartLLBot('sign');
   }
 
-  if (webui && !onebot && Date.now() - lastAutoLoginAttempt > AUTO_LOGIN_COOLDOWN) {
-    lastAutoLoginAttempt = Date.now();
-    console.log('[watch] 🔧 检测到 LLBot WebUI 在线但未登录，尝试自动登录...');
-    autoLoginLLBot(20, 3000);
+  // 告警搬到下面「登录态变化」那道门里喊（2026-09-13）：以前只在 checkLoginState() 里喊
+  //   `retries >= LOOP_THRESHOLD` 这一种，于是另两种**确定坏**的红——登错号、以及停在扫码页
+  //   (:3001 一直不通)——全程静默：health.log 里有、桌面无气泡，人只能靠自己发现 cyx 不回消息。
+  //   挂在变化门上还顺手解决了"每 60s 重复喊同一条"的问题。
+
+  // 登录态变化**单独记一行——必须挂在下面 `ok !== lastHealthOk` 那道门之外**。
+  // 那道门只在 ok 变化时开；而被顶号后 ok 可能一直为真（假绿），连一行都不会留，
+  // 这正是 09-12 事故监控全程失明的机制（23:28:34 被顶号，23:31:07 还在写「心跳 #80 — 正常」）。
+  if (loginKey !== lastLoginState) {
+    const from = lastLoginState || '启动';
+    const mark = loginKey === 'green' ? '✅' : loginKey === 'booting' ? '⏳' : loginKey === 'yellow' ? '⚠️' : '🔴';
+    const desc = loginKey === 'booting'
+      ? `启动中（:${ports.llbot} 尚未监听，llbot 还在起，宽限 ${Math.round(LLBOT_STARTUP_GRACE_MS / 1000)}s）`
+      : describeLoginState(login);
+    const now = new Date().toLocaleString('zh-CN', { timeZone: 'Asia/Shanghai' });
+    console.log(`[watch] LLBot 登录态 ${from} → ${loginKey}: ${desc}`);
+    writeHealthLog(`[${now}] ${mark} LLBot 登录态: ${desc}\n`);
+    lastLoginState = loginKey;
+
+    // 确定坏 → 喊人（宽限期内不喊，那只是还没起完）。挂在"变化"门上，转红那一刻才喊，不重复刷。
+    if (loginKey === 'red') alertNeedScan(loginTroubleReason(login, scanQrWait()));
+  }
+
+  // 宽限期内不去 quick-login：llbot 的 WebUI 常比 :3001 早开（08:09:42 vs 08:09:51），
+  //   中间这段"webui 在线但未登录"是**正常启动过程**，不是登不上——此刻戳 quick-login 是白打，还会刷日志。
+  if (!booting && webui && !onebotPort && Date.now() - lastAutoLoginAttempt > AUTO_LOGIN_COOLDOWN) {
+    // 同样要先有可恢复的会话文件（见 hasRestorableSession）——webui 在线 ≠ 有东西可恢复。
+    // 旧代码在这里无条件打 20 次：会话作废/停在扫码页时就是**纯粹的 quick-login 风暴**
+    //   （09-13 实测 20 次/2 分钟、~600 次/小时，且每次都让 LLBot 重出一张码，正在扫的人被反复换码）。
+    lastAutoLoginAttempt = Date.now();   // 无论打不打，都推后下一轮，免得每个健康检查周期都刷一行
+    if (hasRestorableSession()) {
+      console.log('[watch] 🔧 检测到 LLBot WebUI 在线但未登录，尝试自动登录...');
+      autoLoginLLBot(20, 3000);
+    } else {
+      console.log('[watch] ⏭ 不尝试 quick-login：本地没有可恢复的会话文件（qq-session-<uin>.json 不在），只能人工扫码');
+    }
   }
 
   if (!filter) {
@@ -1238,12 +1551,21 @@ async function healthCheck() {
     checkStuckSession();
   }
 
-  const ok = onebot && filter && ccconnect && claudeCode;
+  // ok 的含义收紧了：**绿必须有证据**。旧式 `onebot && …` 里的 onebot 只是"端口通"，
+  // 被顶号时恒真 → 假绿。现在只有拿到 `qq-session-<cyx>.json` 才算绿。
+  const othersOk = filter && ccconnect && claudeCode;
+  const ok = loginKey === 'green' && othersOk;
+  const llbotMark = loginKey === 'green' ? '✅' : loginKey === 'booting' ? '⏳' : loginKey === 'yellow' ? '⚠️' : '❌';
 
-  if (ok !== lastHealthOk) {
+  // 宽限期内**只记状态、不写行**：写行会留一条开机噪声 ❌；而若干脆不动 `lastHealthOk`，
+  //   它初值是 `true`，等 llbot 起来 ok 也变 true 时 `!==` 判等 → 反而把该有的「✅ 全部正常」
+  //   一起吞掉。故记成"未就绪"(false)，起来后照常写 ✅；宽限期过了仍没起来 → 写 ❌。
+  if (booting) {
+    lastHealthOk = false;
+  } else if (ok !== lastHealthOk) {
     lastHealthOk = ok;
     const now = new Date().toLocaleString('zh-CN', { timeZone: 'Asia/Shanghai' });
-    const detail = ok ? '全部正常' : `OneBot:${onebot ? '✅' : '❌'} Filter:${filter ? '✅' : '❌'} CC:${ccconnect ? '✅' : '❌'} Claude:${claudeCode ? '✅' : '❌'}`;
+    const detail = ok ? '全部正常' : `LLBot:${llbotMark} Filter:${filter ? '✅' : '❌'} CC:${ccconnect ? '✅' : '❌'} Claude:${claudeCode ? '✅' : '❌'}`;
     const line = `[${now}] ${ok ? '✅' : '❌'} ${detail}\n`;
     console.log(`[watch] 健康状态变化: ${detail}`);
     writeHealthLog(line);
@@ -1251,8 +1573,14 @@ async function healthCheck() {
 
   if (healthCheckCount % 10 === 0) {
     const now = new Date().toLocaleString('zh-CN', { timeZone: 'Asia/Shanghai' });
-    const line = `[${now}] 心跳 #${healthCheckCount} — ${ok ? '正常' : '异常'}\n`;
-    writeHealthLog(line);
+    // 黄（登录态未知）不写成「异常」：LLBot 暖机/等在扫码页时会短暂进这一档，
+    // 一个字之差决定人要不要半夜爬起来——未知就说未知，别升级成故障。
+    const hb = booting ? '启动中（LLBot 尚未监听）'
+      : !othersOk ? '异常'
+        : loginKey === 'green' ? '正常'
+          : loginKey === 'yellow' ? '正常（LLBot 登录态未知 ⚠️）'
+            : '异常';
+    writeHealthLog(`[${now}] 心跳 #${healthCheckCount} — ${hb}\n`);
   }
 }
 

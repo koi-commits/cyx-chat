@@ -27,7 +27,17 @@ const PORTS = {
   filter: Number(process.env.CYX_STATUS_FILTER_PORT) || 3002,
   inject: Number(process.env.CYX_STATUS_INJECT_PORT) || 3003,
 };
+// LLBot 数据/日志目录：**数据目录不再在这里定义**——会话文件判据已收进 memory/llbot-login-state.js
+// （它自己持有 DEFAULT_DATA_DIR），留两个副本就是下一个漂移点。日志目录仍归 status 用（展示心跳/错误）。
 const LLBOT_LOG_DIR = 'D:/LLBot/bin/llbot/data/logs';
+// 期望登录的 QQ（cyx），取自 config/identity.json；读不到退回内置值。
+// 2026-09-11 事故：扫码时登成了主人的号（2677900455），而 status 只看端口+心跳，
+// 照样报「✅ 已登录」——错号差点一路跑下去。
+const EXPECTED_UIN = (() => {
+  try {
+    return String(JSON.parse(fs.readFileSync(path.join(CYX_CHAT, 'config', 'identity.json'), 'utf8')).qq.cyx);
+  } catch { return '3981196346'; }
+})();
 const CONVERSATION_LOG = "C:/Users/ko'i/.claude/projects/D--Claude-code/memory/时间线/cyx-conversation-log.md";
 const CHECKPOINT = path.join(CYX_CHAT, 'logs', 'watch-checkpoint.json');
 const HEALTH_LOG = path.join(CYX_CHAT, 'logs', 'health.log');
@@ -45,6 +55,11 @@ const JSON_OUT = process.argv.includes('--json');
 const MEMORY_INDEX = "C:/Users/ko'i/.claude/projects/D--Claude-code/memory/我们的记忆/memory-index.json";
 let distill = null;
 try { distill = require('./memory/distill.js'); } catch (e) { distill = null; }
+
+// LLBot 登录态判据 —— **与 watch.js 共用同一份**（memory/llbot-login-state.js）。
+// 2026-09-12 事故的教训：watch 与 status 各自判「LLBot 健康」，两套判据同时失效、同时报假绿；
+// 判据存两份就一定漂移，所以收进一个模块，两边 require 同一个文件。
+const { judgeLoginState } = require('./memory/llbot-login-state');
 
 // === 基础工具 ===
 
@@ -120,8 +135,18 @@ function ageStr(ms) {
 // === 各组件探测 ===
 
 async function probeLLBot() {
-  const up = await checkPort(PORTS.llbot);
-  let log = { file: null, lastMetaAgeS: null, login: '—', lastError: null };
+  // 三态判定全部走共用模块：绿 = 有 cyx 的会话文件；黄 = :3001 在但登录态未知；红 = 端口不通/重试循环/登错号。
+  // 2026-09-12 事故：这里原先是「心跳近（≤5min）→ adapter 在推 meta_event → QQ 已登录」——
+  //   但被顶号（[Kick] code=1001）后适配器仍占着 :3001、meta_event 照推，该判据照样报「✅ 已登录」。
+  //   适配器活着 ≠ QQ 登录着。心跳/登录标记现在只作**展示**，不再参与判定。
+  const verdict = await judgeLoginState({ port: PORTS.llbot, expectedUin: EXPECTED_UIN });
+  const up = verdict.portUp;
+  let log = {
+    file: null, lastMetaAgeS: null, login: '—', lastError: null, loginMarker: null,
+    uin: verdict.uin, uinOk: verdict.state === 'green' ? true : (verdict.wrongUins.length ? false : null),
+    state: verdict.state, reason: verdict.reason, kickText: verdict.kickText, retries: verdict.retries,
+  };
+
   try {
     const files = fs.readdirSync(LLBOT_LOG_DIR)
       .filter((f) => /^llbot-.*\.log$/.test(f))
@@ -161,11 +186,14 @@ async function probeLLBot() {
 
     log.lastMeta = lastMeta;
     log.lastMetaAgeS = lastMeta ? Math.floor((NOW - lastMeta) / 1000) : null;
-    // 心跳近（≤5min）→ adapter 在推送 meta_event → QQ 已登录；否则看登录标记兜底
-    if (log.lastMetaAgeS != null && log.lastMetaAgeS <= 300) log.login = '已登录';
-    else if (loginMarker) log.login = loginMarker;
+    log.loginMarker = loginMarker;
+    // ⚠️ 这里原来写的是「心跳近（≤5min）→ adapter 在推 meta_event → QQ 已登录」——**已删除**。
+    // 被顶号后适配器仍占着 :3001、meta_event 照推，那条推断会把已经死掉的会话判成「已登录」。
+    // 登录标记（会话恢复/需扫码/auth 已校验）现在只作展示补充，判定权全归上面的 verdict。
     log.lastError = lastError;
   }
+  // 展示用的一行：绿 = 已登录（号）；其余沿用共用模块的 reason（未知/登错号/协议层登不上…）
+  log.login = verdict.state === 'green' ? `已登录（${verdict.uin}）` : verdict.reason;
   return { up, ...log };
 }
 
@@ -314,11 +342,21 @@ function fmtSession(ccAlive, s) {
 }
 
 function fmtLLBot(ll) {
-  if (!ll.up) return '❌ LLBot 端口 3001 不通';
-  let t = '✅ 在线';
-  if (ll.login !== '—') t += ` · QQ ${ll.login}`;
-  t += ` · 心跳 ${ll.lastMetaAgeS == null ? '—' : ageStr(ll.lastMetaAgeS * 1000)}`;
-  return t;
+  const hb = ` · 心跳 ${ll.lastMetaAgeS == null ? '—' : ageStr(ll.lastMetaAgeS * 1000)}`;
+  // 登错号比端口不通更隐蔽：管道全绿、消息却在以错误的账号收发（2026-09-11 事故）
+  if (ll.state === 'red' && ll.uinOk === false) return `❌ 登录账号不对：${ll.uin}（应为 ${EXPECTED_UIN}）${hb}`;
+  // 启动标记（需扫码/会话恢复/auth 已校验）只是**提示**，且是 head 里 last-wins 的陈旧值——
+  // 今早扫码登成功后 '需扫码' 仍留在日志头部，挂在绿线上就是说反话。故只在红/黄（真出问题时）显示。
+  const hint = ll.loginMarker ? ` · 启动标记:${ll.loginMarker}` : '';
+  if (ll.state === 'red') {
+    return `❌ ${ll.reason}${ll.kickText ? ` · ${ll.kickText}` : ''}${hint}${hb}`;
+  }
+  // 黄 = "不知道"，**不是"在线"**。写成 ✅ 就是 09-12 的假绿；写成 ❌ 又是半夜误报。
+  if (ll.state === 'yellow') return `⚠️ ${ll.reason}${hint}${hb}`;
+  // 绿：唯一有证据的一档 —— LLBot 按登录成功写下了 qq-session-<cyx>.json
+  let t = `✅ 在线 · QQ ${ll.uin}`;
+  if (ll.retries > 0) t += ` · 重试 ${ll.retries}`;
+  return t + hb;
 }
 
 function fmtWatch(w) {
@@ -378,6 +416,22 @@ function outboundWindows(ob) {
   return w;
 }
 
+// 出站当下健康判定（2026-09-04 误报修）：只看「能不能发出去」，不看 24h 历史错误。
+// 规则：无错误 → 健康；有错误但最近一次成功送达晚于上次错误 → 已恢复 → 健康；
+//       只有错误且其后无任何成功送达（即最新出站结局是失败）→ 真的发不出去 → 异常。
+function outboundHealthOk(ob) {
+  if (!ob || !Array.isArray(ob.events)) return false;
+  let lastDelivered = null, lastError = null;
+  for (const e of ob.events) {
+    if (!e || typeof e.ts !== 'number') continue;
+    if (e.kind === 'delivered') lastDelivered = Math.max(lastDelivered ?? -1, e.ts);
+    else if (e.kind === 'error') lastError = Math.max(lastError ?? -1, e.ts);
+  }
+  if (lastError == null) return true;
+  if (lastDelivered == null) return false;
+  return lastDelivered > lastError;
+}
+
 function fmtOutbound(ob) {
   if (!ob || !Array.isArray(ob.events)) return '❓ /metrics 读不到';
   const w = outboundWindows(ob);
@@ -394,12 +448,14 @@ function fmtOutbound(ob) {
 function buildRows(data) {
   const { llbot, filter, session, watch, sticker, review, physio } = data;
   const rows = [
-    { name: 'LLBot', ok: llbot.up, text: fmtLLBot(llbot) },
+    // ok 三态：true=绿 / false=红 / null=黄（登录态未知）。旧式 `llbot.up && llbot.uinOk !== false`
+    // 在"端口通但会话文件没了"（uinOk=null）时判绿 —— 那正是 09-12 假绿的入口。
+    { name: 'LLBot', ok: llbot.state === 'green' ? true : llbot.state === 'yellow' ? null : false, text: fmtLLBot(llbot) },
     { name: 'filter', ok: filter.reachable && filter.ccAlive, text: filter.reachable
         ? `✅ ${filter.ccAlive ? 'ccAlive' : 'ccAlive:❌'} · ${filter.llAlive ? 'llAlive' : 'llAlive:❌'} · 对话${filter.active ? '活跃' : '空闲'}${
             filter.lastActivityAgeMs == null ? '' : filter.lastActivityAgeMs > 365 * 24 * 3600 * 1000 ? ' · 无活动记录' : ` ${ageStr(filter.lastActivityAgeMs)}`}`
         : '❌ :3003 不通' },
-    { name: '出站', ok: filter.outbound ? outboundWindows(filter.outbound).err24h === 0 : false, text: fmtOutbound(filter.outbound) },
+    { name: '出站', ok: filter.outbound ? outboundHealthOk(filter.outbound) : false, text: fmtOutbound(filter.outbound) },
     { name: 'cyx 会话', ok: filter.ccAlive, text: fmtSession(filter.ccAlive, session) },
     { name: 'memory', ok: watch.alive, text: fmtWatch(watch) },
     { name: '记忆审批', ok: true, text: fmtReview(review) },
@@ -504,7 +560,12 @@ async function promptReview(review) {
 
 function printTable(data) {
   const rows = buildRows(data);
-  const allOk = rows.every((r) => r.ok);
+  // 三态收口：**只有全部为 true 才算"全部正常"**。null（未知）不再被当成通过——
+  // 旧式 `r.ok` 里 null 是 falsy，看着像拦住了，但它同时会掉进 down 列表被写成"异常组件"，
+  // 把"不知道"说成"坏了"。未知必须是独立的一档。
+  const allOk = rows.every((r) => r.ok === true);
+  const bad = rows.filter((r) => r.ok === false).map((r) => r.name);
+  const unknown = rows.filter((r) => r.ok === null).map((r) => r.name);
   const errors = fmtErrors(data.errors);
 
   // 表头宽度按 CJK 双宽对齐
@@ -519,8 +580,13 @@ function printTable(data) {
   console.log(line);
   console.log(` 最近错误 │ ${errors.join(' / ')}`);
   console.log(line);
-  const down = rows.filter((r) => !r.ok).map((r) => r.name);
-  console.log(allOk ? ' ✅ 全部正常' : ` ❌ 异常组件: ${down.join(', ')}`);
+  let verdict;
+  if (allOk) verdict = ' ✅ 全部正常';
+  else if (bad.length) verdict = ` ❌ 异常组件: ${bad.join(', ')}`;
+  else verdict = ` ⚠️ 全部在线，但 ${unknown.join(', ')} 状态未知`;
+  // 有真异常时也把"未知"带上——不然没被点名的那几项会被人默认成"好的"
+  if (bad.length && unknown.length) verdict += ` · ⚠️ ${unknown.join(', ')} 状态未知`;
+  console.log(verdict);
 }
 
 function printJSON(data) {
