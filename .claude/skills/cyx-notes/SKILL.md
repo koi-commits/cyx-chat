@@ -1,6 +1,6 @@
 ---
 name: cyx-notes
-description: 网课/视频转学习笔记（双轨） — 输入网课或B站视频链接，下载→①音频轨(抽音分段转写)→②视觉轨(抽帧qwen-vl读板书)→双轨合成结构化思维导图笔记，存 D:\学习笔记。使用时机：只要 lzt 发来网课/教学视频链接、说"帮我整理这节课""做思维导图""记笔记"，都要用这个skill。
+description: 网课/视频转学习笔记（双轨） — 输入网课或B站视频链接，下载→①音频轨(抽音分段转写)→②视觉轨(抽帧qwen-vl读板书)→双轨合成结构化思维导图笔记，存 Obsidian 记忆库「学习笔记」区。使用时机：只要 lzt 发来网课/教学视频链接、说"帮我整理这节课""做思维导图""记笔记"，都要用这个skill。
 ---
 
 # cyx-notes — 网课转学习笔记（双轨）
@@ -15,7 +15,7 @@ lzt 发来网课/教学视频链接（B站/其他），说"帮我整理这节""�
 
 ## 输出
 
-生成 Markdown 结构化笔记（含思维导图结构），存到 **`D:\学习笔记\`** 下，文件名按课程主题命名（如 `夹逼定理求数列极限（高数上）.md`）。笔记必须**双轨合成**：以音频讲解为主线，把视觉轨的板书/公式/题目按时间点嵌入对应章节。
+生成 Markdown 结构化笔记（含思维导图结构），**统一存到 Obsidian 记忆库「学习笔记」区**：`C:\Users\ko'i\.claude\projects\D--Claude-code\memory\学习笔记\`（= Obsidian 打开的 `D:\Claude code\.claude\projects\D--Claude-code\memory\学习笔记\`，同一目录），文件名按课程主题命名（如 `夹逼定理求数列极限（高数上）.md`）。**不再往 `D:\学习笔记\` 写**（已废弃，2026-08-23 清理）。笔记必须**双轨合成**：以音频讲解为主线，把视觉轨的板书/公式/题目按时间点嵌入对应章节。
 
 ## 工作流程
 
@@ -58,7 +58,7 @@ python "D:/Claude code/cyx-chat/tools/frames_extract.py" "<视频>.mp4" "<主题
   - **视觉后端 `--vision`**（默认 `qwen`；2026-08-23 38组 vs 38组对比结论写死，防再试错）：
     - `qwen`（默认）—— DashScope qwen-vl-plus（filter.js 同款眼睛）：**永远干净稳定**，38 组实测零散文；代价是圈划/批注/箭头等细节常漏
     - `deepseek` —— deepseek-v4-flash-vision-exp（平台视觉实验模型，**不是** v4-flash 文本模型，后者无视觉；走 anthropic 兼容端点，key 同 cyx 对话）：**细节炸裂**——红蓝圈、手写批注、箭头、小字、公式完整度都高一档；代价是 thinking 爱想，约 4 成组把干净 text 挤成**英文思考散文**（内容仍在，合成时能提取）
-    - **决策**：默认 qwen 保证稳定；**要抠板书批注细节时切 `--vision deepseek` 当备选深挖**
+    - **决策**：默认 qwen 保证稳定；**deepseek 深挖触发规则（2026-08-23 lzt 拍板，写死防纠结）**：① 每节网课视觉轨默认 qwen 全自动打底，不用问；② lzt 主动开口"抠板书批注/深挖细节" → 立即切 `--vision deepseek`；③ cyx 自己发现板书批注密集（圈划多/例题步骤密/手写批注多）→ **先问 lzt 一句**"这节要不要深挖"，点头才挖，绝不擅自烧双倍钱；④ 常规课不折腾，qwen 一条龙
   - **断点续跑**：`--resume-from <旧输出文件>` —— 网络崩/余额断后补跑，只重烧失败/空组，好的组一帧不重烧（2026-08-23 加）
 - **输出编码**：`frames_extract.py` 强制 **UTF-8**（qwen-vl 可能返回数学符号如 ∃，GBK 编不了会崩）——读取用 `encoding='utf-8'`，与音频轨 transcribe.py 的 GBK 不同，别搞混
 - **数学课尤其重要**：公式、板书、例题步骤都在屏幕上，光靠转写抓不到
@@ -93,7 +93,8 @@ tags: [学习笔记]
 - 最重要/易错的点
 ```
 
-### 7. 保存到 D:\学习笔记\
+### 7. 保存到 Obsidian 记忆库「学习笔记」区
+- 路径：`C:\Users\ko'i\.claude\projects\D--Claude-code\memory\学习笔记\`（= Obsidian 打开的 D 盘 `D:\Claude code\.claude\projects\D--Claude-code\memory\学习笔记\`，同一目录；**D:\学习笔记 已废弃**）
 - 按主题命名，如 `夹逼定理求数列极限（高数上）.md`
 - 告诉 lzt 文件位置，提醒他"自己过一遍、重新整理成自己的知识"——笔记是帮他省搭结构，不是替他学
 
@@ -114,5 +115,5 @@ tags: [学习笔记]
 - **转写/识别编码**：transcribe.py 输出 GBK（读用 `encoding='gbk'`）；**frames_extract.py 强制 UTF-8**（数学符号 ∃ 等 GBK 编不了，读用 `encoding='utf-8'`，别混）
 - **视觉轨工具**：`tools/frames_extract.py`（2026-08-23 新增）——依赖 ffmpeg + DashScope qwen-vl-plus；视频轨失败（无板书/纯口播）可以跳过但要在笔记里注明"无板书"，**不能静默省略**
 - **没有字幕的视频**：走下载+转写+视觉方案，不依赖字幕
-- **输出位置固定**：一律 `D:\学习笔记\`，不写别处
-- **不要越权**：只处理 lzt 明确发来的课程视频，文件只放 D:\学习笔记 和 D:\Downloads
+- **输出位置固定**：一律 Obsidian 记忆库「学习笔记」区（`C:\Users\ko'i\.claude\projects\D--Claude-code\memory\学习笔记\` = `D:\Claude code\.claude\projects\D--Claude-code\memory\学习笔记\`），不写别处；**`D:\学习笔记` 已废弃**（2026-08-23 lzt 确认清理）
+- **不要越权**：只处理 lzt 明确发来的课程视频，中间文件放 D:\Downloads，最终笔记只放记忆库学习笔记区

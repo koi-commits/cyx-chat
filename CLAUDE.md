@@ -54,7 +54,7 @@ cyx 已解锁四类"明确触发"式重工具，规则详见 `.claude/skills/cyx
 | 视频全栈 | cyx-video | yt-dlp（D:\nodejs）→ D:\Downloads；ffmpeg 抽音 → tools/transcribe.py（DashScope qwen3-asr-flash）转写 |
 | 浏览器操作 | cyx-browser | opencli（profile s964md47；**先确保 Chrome 有可见窗口**，否则报 No current window） |
 | 文档生成 | cyx-docs | python-docx / openpyxl / python-pptx / reportlab（D:\tools\py-docs） |
-| 学习笔记 | cyx-notes | yt-dlp 下载 → ffmpeg 抽音分段 → tools/transcribe.py（DashScope）转写 → 结构化笔记存 D:\学习笔记 |
+| 学习笔记 | cyx-notes | yt-dlp 下载 → ffmpeg 抽音分段 → tools/transcribe.py（DashScope）转写 → 结构化笔记存 Obsidian 记忆库「学习笔记」区（`C:\Users\ko'i\.claude\projects\D--Claude-code\memory\学习笔记\`，= D 盘 Obsidian vault 同目录；D:\学习笔记 已废弃） |
 | 生理感知 | cyx-physio | physio-now 快照（L2 常驻，被动）+ curl :8090/trends 按需深查 |
 | 照片 P 图 | （cyx-qq 内置） | Pillow（系统 python）→ 出站 `[CQ:image,file=file:///...]` 发回；取原图走 LLBot :3001 ws `get_image` |
 
@@ -62,6 +62,7 @@ cyx 已解锁四类"明确触发"式重工具，规则详见 `.claude/skills/cyx
 - **分级+兜底**：日常聊天只用 Read；重工具只在 lzt 明确开口时用（触发词见 SKILL.md）
 - **红线三样**：隐私凭据 / 不可逆外发 / 系统级破坏，永远不碰
 - **工具卡了最多重试一次**，不行就告诉 lzt"搞不定"+ 替代方案，不硬试
+- **开放型研究必须收敛（2026-09-03 事故后加）**：lzt 委托"查很多家 / 全网对比"这类开放调研时，WebFetch/WebSearch **最多抓 2–3 次就收口**给结论或下一步建议；绝不无限抓取（本次 cyx 为对比几十家机场连发 8 次 WebFetch 悬挂 → turn 卡死 → watch 误判死锁重启循环）。抓不到 / 站 403 就直接说"这部分网上没干净结论，建议以官方为准"，不换站硬追到底
 - **cyx-physio 是被动+按需类**（区别于其余"明确触发"重工具）：对话明显涉及身体状况且快照不足时，cyx 自主深查一次趋势（单次 curl，卡住/失败自然回落，红线见 skill）
 - **转写模型名是 `qwen3-asr-flash`**（不是 `qwen-audio-3.0-asr-flash`，那个调用报 format is empty）
 - **P 图约定（2026-08-11 lzt 定）**：① 照片（lzt 发来让 cyx P 的图，非贴纸）统一放 **E 盘**，分开放——原图一个文件夹、P 的图一个文件夹；② **每次拿到照片后必须询问 lzt 要 P 出什么效果**，不能仅靠主观判断；可识别完整张图后给建议（已有视觉模型）
@@ -89,6 +90,8 @@ cyx 已解锁四类"明确触发"式重工具，规则详见 `.claude/skills/cyx
 | cyx 不回消息 | cc-connect 不在运行 | watch.js 每 1 分钟检测 + 自动拉起 |
 | | Claude Code 卡死（session 无回复） | watch.js 读 session JSON — 新 session 90s 宽限期 + 3min 超时 → 杀 claude+cc-connect → filter.js 回放最近 5 条消息（含已转发但未回复的） |
 | | LLBot sign 过期（~2h，非确定性） | ⚡ watch.js 自动检测 + 重启 LLBot + 自动登录（`POST /api/quick-login`）— 15min 冷却，全程无需人工 |
+| LLBot `:3001` 不监听（llbot 进程活着、WebUI :3080 在） | **死会话**——保存会话被 QQ 服务端作废，日志有 `Saved session expired` + `retCode=-10003 身份验证失败，请你重新登录` | ⚡ watch.js `checkDeadSession` 自动改名 `.dead-<日期>` + 重启 → **仍需人工扫码**（quick-login 无源可恢复）。⚠️ 别被同屏的 `sign 未初始化 (auth_token 未配?)` 带偏——那是良性暖机表象，后面紧跟 `auth_token 校验通过`。详见根 `CLAUDE.md` 踩坑 |
+| cyx 不回消息，但**看哪儿都正常**（`:3001` 在监听、心跳照跳、status.js 无异常） | **被顶号**——cyx 号在手机/别处登录 → QQ 下发 `[Kick] code=1001 异地登录顶号` → 协议层会话被服务端作废（**不产生 `-10003`**，跟死会话是两回事，`checkDeadSession` 匹配不到） | ⚡ 登录态判据（`memory/llbot-login-state.js`，watch.js 与 status.js **共用同一份**）告警（桌面气泡 + 健康日志）→ **仍需人工扫码**；扫码成功前**先把手机 QQ 切回 lzt 自己的号**，否则扫完还会被再顶一次。⚠️ 别被"全绿"骗了：被顶号后 OneBot 适配器仍占着 `:3001`、`meta_event` 照推，端口探测和心跳判据**双双失效**。判据已改三态：**绿** = 有 `qq-session-<cyx>.json` 才算（唯一有证据的一档）、**黄** = `:3001` 在但无 cyx 会话文件（未知，不报"正常"）、**红** = 坏；`status.js` 的 LLBot 行同理。详见根 `CLAUDE.md` 踩坑 |
 | cyx 发了系统通知/日志到 QQ | filter.js 白名单不够 | 已拦截 💭🔧🧾⚠️📬⏰ + 日志/PowerShell/路径模式 |
 | cyx 忘掉刚才聊了什么 | session 因 idle 重置 | 新 session 启动读最后 200 行对话日志 |
 | cyx 前后矛盾（"去睡觉了"→"在写卷子"） | 新 session 没检查自己上一段说了什么 | SKILL.md 第二步强制审视 `**cyx**:` 最后几条，保持状态连续 |
