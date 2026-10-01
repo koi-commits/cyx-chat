@@ -10,6 +10,10 @@ Thumbs.db
 proxy/config.json
 proxy/secrets.json
 
+# qqbot-bridge：AppID/AppSecret 是凭据，openid 映射表是运行期状态，都不进 git
+qqbot-bridge/credentials.json
+qqbot-bridge/data/
+
 # 运行时产物（备份/日志/临时照片/python 缓存/备份目录——留在磁盘，不进 git）
 *.bak*
 *.log
