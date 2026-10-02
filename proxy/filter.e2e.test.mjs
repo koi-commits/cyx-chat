@@ -10,7 +10,8 @@ import { spawn } from 'node:child_process';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { setTimeout as sleep } from 'node:timers/promises';
-import { readFileSync } from 'node:fs';
+import { readFileSync, existsSync, unlinkSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const identity = JSON.parse(readFileSync(join(__dirname, '..', 'config', 'identity.json'), 'utf8'));
@@ -23,6 +24,7 @@ const CYX_QQ = identity.qq.cyx;
 const REPLY_TIMEOUT_MS = 800; // 生产 20s，测试压到 800ms
 const ACTIVE_WINDOW_MS = 800; // 生产 15min，测试压到 800ms（用后即衰）
 const ECHO_TIMEOUT_MS = 600;  // 生产 5s，测试压到 600ms（测 no_ack 回执超时）
+const TEST_PID_FILE = join(tmpdir(), `cyx-filter-e2e-${process.pid}.pid`);
 
 const failures = [];
 function check(name, cond, extra = '') {
@@ -120,6 +122,7 @@ const filter = spawn('node', ['filter.js'], {
     FILTER_INJECT_REPLY_TIMEOUT_MS: String(REPLY_TIMEOUT_MS),
     FILTER_ACTIVE_WINDOW_MS: String(ACTIVE_WINDOW_MS),
     FILTER_ECHO_TIMEOUT_MS: String(ECHO_TIMEOUT_MS),
+    FILTER_PID_FILE: TEST_PID_FILE,
   },
 });
 filter.stdout.on('data', (d) => process.stdout.write(`  [filter] ${d}`));
@@ -375,16 +378,103 @@ async function main() {
     !!cqMsg && textOf(cqMsg).includes('[CQ:image,file=file:///D:/不存在/示例.png]'),
     cqMsg ? textOf(cqMsg) : '(未送达)');
 
+  // 9h. 机器文本闸门（2026-09-19：lzt 收到 402 报错刷屏 + NO_REPLY 哨兵原文 + 40 多条英文施工旁白）
+  // 判据本体的单测在 sanitize.test.js；这里验的是**接线** —— 真跑一遍 processOutbound，
+  // 看什么真的没进 LLBot。这一层必须真跑：判据写对了但没接上，线上照样漏。
+  const before9h = outbound.length;
+  const machineDrop = [
+    'API Error: 402 Insufficient Balance',
+    'API Error: Connection refused — a firewall or proxy may be blocking it',
+    'Let me systematically locate the content with strip crops.',
+    'All 16 pages read. Now let me crop a few regions at full resolution to verify ambiguous details.',
+    'Now the second paper, tj-1.',
+    'NO_REPLY',
+  ];
+  for (const m of machineDrop) {
+    cc.send(JSON.stringify({ action: 'send_private_msg', params: { user_id: Number(KOI_QQ), message: m } }));
+  }
+  await sleep(700);
+  const leaked = outbound.slice(before9h).map(JSON.parse).filter((j) => toKoi(JSON.stringify(j)));
+  const leakedTexts = leaked.map(textOf);
+  for (const m of machineDrop) {
+    const head = m.slice(0, 24);
+    check(`机器文本闸门: 未送达 LLBot — ${head}`, !leakedTexts.some((t) => t.includes(head)), JSON.stringify(leakedTexts));
+  }
+
+  // 9i. 会话语体不能被误伤（这是这条判据唯一的风险面：静默丢弃）
+  const before9i = outbound.length;
+  const mustKeep = [
+    '老公，我先去写作业了',
+    '233',
+    'ok',
+    'www',
+    '我说 NO_REPLY 是个哨兵值', // 哨兵出现在句中 → 是正文，不许剥
+  ];
+  for (const m of mustKeep) {
+    cc.send(JSON.stringify({ action: 'send_private_msg', params: { user_id: Number(KOI_QQ), message: m } }));
+  }
+  await sleep(700);
+  const kept = outbound.slice(before9i).map(JSON.parse).filter((j) => toKoi(JSON.stringify(j))).map(textOf);
+  for (const m of mustKeep) {
+    check(`会话语体未误伤: 送达 LLBot — ${m.slice(0, 16)}`, kept.some((t) => t.includes(m.slice(0, 16))), JSON.stringify(kept));
+  }
+  check('句中哨兵未被剥（剥的是尾行标记，不是词）',
+    kept.some((t) => t.includes('NO_REPLY 是个哨兵值')), JSON.stringify(kept));
+
+  // 9j. 哨兵在 array 出站里：实测形状是「长正文 text 段（尾部带标记）+ image 段」
+  // → 该剥标记留正文、图片保住，**不许整条丢**（整条丢会丢真消息）
+  const before9j = outbound.length;
+  cc.send(JSON.stringify({
+    action: 'send_private_msg',
+    params: {
+      user_id: Number(KOI_QQ),
+      message: [
+        { type: 'text', data: { text: '老婆，先跟你说个事——语料里查出 6 处重卷。\n\nNO_REPLY' } },
+        { type: 'image', data: { file: 'file:///D:/Claude code/cyx-chat/stickers/favorites/(猫恋) 晚安.png' } },
+      ],
+    },
+  }));
+  await sleep(500);
+  const sentinel = outbound.slice(before9j).map(JSON.parse).find((j) => toKoi(JSON.stringify(j)) && textOf(j).includes('6 处重卷'));
+  check('array 哨兵: 正文照发（不是整条丢）', !!sentinel, JSON.stringify(outbound.slice(before9j).map(textOf)));
+  check('array 哨兵: 标记已剥（正文里无 NO_REPLY）',
+    !!sentinel && !textOf(sentinel).includes('NO_REPLY') && !JSON.stringify(sentinel.params.message).includes('NO_REPLY'),
+    sentinel ? JSON.stringify(sentinel.params.message) : '(未送达)');
+  check('array 哨兵: 图片段保住（哨兵在后面还不止一段时也要剥到）',
+    !!sentinel && Array.isArray(sentinel.params?.message) && sentinel.params.message.some((s) => s?.type === 'image'),
+    sentinel ? JSON.stringify(sentinel.params.message) : '(未送达)');
+
+  // 9k. 纯图片段出站不能被"英文词数"判据误杀（判据喂的是抽出来的正文，不是 JSON 序列化形态）
+  const before9k = outbound.length;
+  cc.send(JSON.stringify({
+    action: 'send_private_msg',
+    params: {
+      user_id: Number(KOI_QQ),
+      message: [{ type: 'image', data: { file: 'file:///D:/Claude code/cyx-chat/stickers/favorites/(喵羽雪) 项目.png' } }],
+    },
+  }));
+  await sleep(400);
+  const imgOnly = outbound.slice(before9k).map(JSON.parse).find((j) => toKoi(JSON.stringify(j)));
+  check('纯图片段出站: 仍送达（未被机器文本判据误杀）',
+    !!imgOnly && Array.isArray(imgOnly.params?.message) && imgOnly.params.message.some((s) => s?.type === 'image'),
+    JSON.stringify(outbound.slice(before9k).map(textOf)));
+
   // 收尾
   try { mws.close(); } catch {}
   try { cc.close(); } catch {}
   filter.kill();
   llWss.close();
   await sleep(200);
+  if (existsSync(TEST_PID_FILE)) unlinkSync(TEST_PID_FILE);
 
   console.log('\n=== 结果 ===');
   if (failures.length === 0) { console.log('全部通过 ✓'); process.exit(0); }
   else { console.log(`${failures.length} 项失败: ${failures.join(' | ')}`); process.exit(1); }
 }
 
-main().catch((e) => { console.error('harness 崩溃:', e); filter.kill(); process.exit(1); });
+main().catch((e) => {
+  console.error('harness 崩溃:', e);
+  filter.kill();
+  try { if (existsSync(TEST_PID_FILE)) unlinkSync(TEST_PID_FILE); } catch {}
+  process.exit(1);
+});

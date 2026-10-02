@@ -10,8 +10,8 @@ const os = require('os');
 const { execFile } = require('child_process');
 const { qq, ports } = require('../config/identity');
 
-// PID 文件（供 start.bat 精准杀进程，不伤及其他 node 进程）
-const PID_FILE = path.join(__dirname, 'filter.pid');
+// PID 文件（供 start.bat 精准杀进程，不伤及其他 node 进程）。测试必须显式覆盖到临时路径。
+const PID_FILE = process.env.FILTER_PID_FILE || path.join(__dirname, 'filter.pid');
 try { fs.writeFileSync(PID_FILE, String(process.pid)); } catch {}
 process.on('exit', () => { try { fs.unlinkSync(PID_FILE); } catch {} });
 
@@ -33,7 +33,10 @@ try {
 // 加载配置（DashScope API Key）
 const CONFIG_PATH = path.join(__dirname, 'config.json');
 const secrets = require('./secrets');
-const { sanitizeOutboundText, sanitizeOutboundMessage } = require('./sanitize');
+const {
+  sanitizeOutboundText, sanitizeOutboundMessage,
+  isMachineOutbound, stripNoReplyFromMessage, messageTextOf
+} = require('./sanitize');
 let CONFIG = {};
 try {
   CONFIG = JSON.parse(fs.readFileSync(CONFIG_PATH, 'utf8'));
@@ -1568,6 +1571,17 @@ function processOutbound(raw, cc) {
           // 归一化 message 为纯字符串（后续管线只接受 string，数组会 throw）：
           // cleanCareText 再剥离关怀段前面的英文分析前缀（如 "Seventh test trigger.\n\n老公，快睡吧"）。
           msg.params.message = cleanCareText(replyText);
+          // 2026-09-19：整条都是英文分析段（无关怀文本）→ 不投递。原先 cleanCareText 对单行输入直接
+          // 原样返回，会把 "Seventh test trigger." 这种分析段当成关怀文本发给主人。
+          if (!msg.params.message) {
+            markDrop('inject-analysis-only');
+            console.log('[filter] inject reply 全是英文分析段，无关怀文本 → 不投递');
+            cc.send(JSON.stringify({
+              status: 'ok', retcode: 0, data: { message_id: 0 }, echo: msg.echo
+            }));
+            try { resolve({ status: 'failed', reason: 'analysis_only' }); } catch {}
+            return null;
+          }
           console.log(`[filter] physio inject reply → ko'i(${targetUser}): ${String(msg.params.message).slice(0, 40)}`);
           metrics.inject.realtime++;
           try { resolve({ status: 'delivered', via: 'realtime', text: msg.params.message }); } catch {}
@@ -1581,7 +1595,21 @@ function processOutbound(raw, cc) {
           return null;
         }
       }
-      const text = msg.params?.message || '';
+      // 2026-09-19 机器文本闸门①：NO_REPLY 哨兵兜底剥离。cc-connect 契约写明尾部标记由它剥掉再投递
+      // （agent-prompts/cc-connect-system-*.md），实测没剥干净（23:17 一条长正文 + 尾部标记原样发到 lzt）。
+      // 剥完什么也不剩 → 整条只有哨兵，按契约不投递；剥完还有正文 → 正文照发（**不整条丢**，那会丢真消息）。
+      const noreply = stripNoReplyFromMessage(msg.params?.message);
+      if (noreply.empty) {
+        markDrop('NO_REPLY');
+        console.log('[filter] dropped: NO_REPLY 哨兵（无正文）');
+        cc.send(JSON.stringify({
+          status: 'ok', retcode: 0, data: { message_id: 0 }, echo: msg.echo
+        }));
+        return null;
+      }
+      msg.params.message = noreply.message;
+
+      const text = msg.params.message || '';
       const textStr = typeof text === 'string' ? text : JSON.stringify(text);
       const dropPrefix = DROP_PREFIXES.find(p => textStr.startsWith(p));
       if (dropPrefix) {
@@ -1595,6 +1623,20 @@ function processOutbound(raw, cc) {
       if (BAD_CONTENT.some(re => re.test(textStr))) {
         metrics.drops.internalContent++;
         console.log(`[filter] dropped internal content: ${textStr.slice(0, 60)}...`);
+        cc.send(JSON.stringify({
+          status: 'ok', retcode: 0, data: { message_id: 0 }, echo: msg.echo
+        }));
+        return null;
+      }
+      // 2026-09-19 机器文本闸门②：API 报错体 / 英文施工旁白。
+      // ⚠️ 判据喂的是**抽出来的正文**（messageTextOf），不是 textStr——textStr 是 JSON 序列化形态，
+      //    纯图片段 `[{"type":"image",…}]` 会被当成"一长串英文词"误杀。判据细节见 sanitize.js。
+      // 这批机器文本同时也会被 watch.js 写进对话日志当"cyx 出站"（= distill 原料），
+      // 在这里丢掉就进不了 LLBot 日志，QQ 与记忆两头都堵住。
+      const plainText = messageTextOf(msg.params.message);
+      if (isMachineOutbound(plainText)) {
+        markDrop('machine-text');
+        console.log(`[filter] dropped machine text: ${plainText.replace(/\n/g, ' ').slice(0, 60)}...`);
         cc.send(JSON.stringify({
           status: 'ok', retcode: 0, data: { message_id: 0 }, echo: msg.echo
         }));
@@ -1735,7 +1777,13 @@ const STATUSLINE_LINE = /^\*{1,2}[^\n]*(?:·|out|ctx|cw|cr|hash)[^\n]*$/i;
 function cleanCareText(raw) {
   if (!raw || typeof raw !== 'string') return raw;
   const lines = raw.split(/\r?\n/).map((s) => s.trim()).filter(Boolean);
-  if (lines.length <= 1) return raw;
+  if (lines.length <= 1) {
+    // 2026-09-19 补：单行也要判。原来这里直接 `return raw`，于是"整条就是一个英文分析段"
+    // （如 "Seventh test trigger."）被当成关怀文本原样发给主人。单行纯 ASCII 且含字母 = 分析段
+    // → 返回空串，由调用方（注入支路）丢弃不投递。单行中文照旧放行。
+    const only = lines[0] || '';
+    return (/^[\x20-\x7E\s]*$/.test(only) && /[A-Za-z]/.test(only)) ? '' : raw;
+  }
   const care = [];
   for (let i = lines.length - 1; i >= 0; i--) {
     if (STATUSLINE_LINE.test(lines[i])) continue; // 状态栏直接剥掉
