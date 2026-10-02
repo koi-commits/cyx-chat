@@ -22,16 +22,21 @@
 //   token 里出现 `+`，那个 token 就被悄悄改坏、码扫了没反应（且极难归因）。decodeURIComponent
 //   不做这个转换，更安全。
 //
-// ── 暴露面（2026-09-28 加"手机那条路"时定的红线）────────────────────────────────
-//   除了 127.0.0.1，**只**多绑一张 Tailscale 的地址，**绝不用 0.0.0.0**。
+// ── 暴露面（2026-10-02 收窄回"只绑回环"）──────────────────────────────────────
+//   **只绑 `127.0.0.1`**。`hosts` 参数留着，但它**只是测试的注入点** —— 生产的两处调用
+//   （watch.js 的 startScanPage / .scratch/qr-now.js）都不传它 ⇒ 实际就绑这一张。
 //   理由：这个页面上挂着的 QR token 等同于登录凭据 —— 谁先扫谁就登进 cyx 号。
-//   绑 0.0.0.0 = 宿舍 WiFi / 校园网上任何一台设备都能打开这张码 ⇒ 等于把 cyx 的号挂在网上
-//   等人扫。Tailscale 是点对点私有网、里面只有 lzt 自己的设备，是"码能到他手机上"的最低暴露面。
-//   同理，配套的防火墙规则（scripts/open-qr-port.ps1）**只放 100.64.0.0/10、不放 LocalSubnet**
-//   —— 这一点与 cyx-physio 的 8090 刻意不同：那边放进来最多读个心率，这边放进来等于给出账号。
+//   这也是本文件**永不**用 0.0.0.0 的原因：绑它 = 宿舍 WiFi / 校园网上任何一台设备都能
+//   打开这张码 ⇒ 等于把 cyx 的号挂在网上等人扫。
+//   ⚠️ **2026-09-28 曾额外绑上 Tailscale 地址**（②「随手救」：让 lzt 人不在 PC 前也能扫），
+//      **2026-10-02 由 lzt 叫停并拆除** ⇒ 扫码页回到"只能在 PC 上打开、对着屏幕扫"。
+//      始末见 docs/cyx-chat-pitfalls.md 的 `## 2026-10-02 ★ 拆掉 ②` —— 别照着旧记录把网卡绑回来。
+//   ⚠️ 当年配套的 Windows 防火墙规则 `cyx-chat-qr-3099` 与 `scripts/open-qr-port.ps1` 也在
+//      这次拆除里处理掉了（脚本已删；规则见该文档那一节——**它撤不撤都不影响暴露面**，
+//      因为这里已经不再监听那个地址了）。
 //
 // 谁拉起它：watch.js 的**两档判决**各自调用 startScanPage()（内部就是 startQrServe），并把 URL
-//   放进气泡/邮件文案 —— ①「会话已被顶号作废」（deadSessionProven）；②「卡死兜底」
+//   放进喊人的文案 —— ①「会话已被顶号作废」（deadSessionProven）；②「卡死兜底」
 //   （sessionStuckProven，2026-09-27 接上）。
 //   **不常驻**：只在真的需要人扫码时才开，免得平时挂着一个指向陈旧码的页面
 //   （LLBot 登着的时候 login-qrcode.png 是上一轮的残骸）；登录成功那一刻 healthCheck 绿档
@@ -55,7 +60,6 @@
 //   所以"改名"这件事仍然只可能由**人按了一下按钮**发起，不变量要保的东西一点没丢。
 
 const fs = require('fs');
-const os = require('os');
 const path = require('path');
 const http = require('http');
 const crypto = require('crypto');
@@ -71,7 +75,7 @@ try {
 const { DEFAULT_LOG_DIRS, DEFAULT_DATA_DIR, quarantineSession } = require('./dead-session-detect');
 
 const PORT = 3099;
-const HOST = '127.0.0.1';   // 本机回环：PC 上看的那条
+const HOST = '127.0.0.1';   // 唯一会绑的地址（2026-10-02 起；见文件头「暴露面」）
 
 // 扫码页标题里的号 + 「清死会话」要清的那份 `qq-session-<uin>.json` 的号。
 //   默认 cyx；watch 拉起时会把 `qq.cyx` 显式传进来（换号只改那一处，不靠改这个默认值）。
@@ -112,19 +116,9 @@ function verdictOf(age) {
   return 'fresh';
 }
 
-// ── Tailscale 地址识别 ────────────────────────────────────────────────────────
-// Tailscale 给自己发的是 100.64.0.0/10（CGNAT 段；刻意避开 10/8、172.16/12、192.168/16）。
-// 按**网段**认，不按网卡名认 —— 网卡名跟系统语言/版本走（这台机上叫 "Tailscale"，别处可能带后缀），
-//   网段是协议规定的。internal 的排除掉了（回环那类）。
-const TAILSCALE_RE = /^100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7])\./;
-function tailscaleIPv4(ifaces = os.networkInterfaces()) {
-  for (const name of Object.keys(ifaces)) {
-    for (const a of ifaces[name] || []) {
-      if (a.family === 'IPv4' && !a.internal && TAILSCALE_RE.test(a.address)) return a.address;
-    }
-  }
-  return null;
-}
+// ⚠️ 这里原本有一段 `tailscaleIPv4()`（按 100.64.0.0/10 网段认 Tailscale 网卡，供 ② 那条
+//   "手机也能打开扫码页"的路用）—— 2026-10-02 随 ② 一起删除。别再把它加回来。
+//   （要查为什么删、当初为什么加，看 docs/cyx-chat-pitfalls.md 的 `## 2026-10-02 ★ 拆掉 ②`。）
 
 // LLBot 写下的那一行。`data=` 之后到行尾是一串不带空格的 URL-encoded 值。
 const QR_URL_LINE_RE = /或浏览器打开二维码网址:\s*\S*[?&]data=(\S+)/;
@@ -201,8 +195,9 @@ async function renderHiRes(content) {
 }
 
 // ── 状态 ──────────────────────────────────────────────────────────────────────
-// servers：**一台机器一个 server**（http 的 listen 一次只绑一个地址，没法一个 server 绑两张网卡）。
+// servers：**一个地址一个 server**（http 的 listen 一次只绑一个地址）。
 //   数组而不是单引用，是为了"只清自己那一份" —— 见下面的 on('error')。
+//   ⚠️ 生产上它**恒为一个元素**（只绑回环）；多地址那一档只有测试会走（显式传 `hosts`）。
 let servers = [];
 
 // 控制口令：「清死会话 + 重出码」那个 POST 要带上它。**防的不是 tailnet 上的人**（那本来就能
@@ -239,23 +234,18 @@ let ctrlPort = PORT;
 //   改了 qrResult 忘了 /state，结果"按钮该灰"那条断言当场变红（本仓被两份 OK_RE 漂移害过一整天）。
 function canPress() { return !!requeueFn && quarantineFn !== noDataDir; }
 
-// 当前这套（活着的）server 对应的对外形状。**每次现算**，这样某一张网卡中途掉了
-//   （Tailscale 退出登录是最常见的），返回给人的 URL 不会指向一个已经不听的地址。
-//   ⚠️ 返回里的 `url` 永远是回环那条（向后兼容：watch 的日志文案与既有测试都用它）。
+// 当前这套（活着的）server 对应的对外形状。**每次现算**，这样地址中途掉了也不会把
+//   一个已经不听的 URL 交给人。
+//   ⚠️ `url` 恒为回环那条 —— watch 的日志文案与既有测试都用它（生产也只剩这一条）。
+//   ⚠️ 2026-10-02 起**没有** `urlTailscale` / `phoneUrl` / `phoneIsTailscale` 了（② 已拆）；
+//      调用方若还在读这三个字段，读到的会是 `undefined`，别把它当"没绑上"来判。
 function qrResult(started) {
   const hosts = servers.map(s => s.host);
   const listening = servers.length > 0 && servers.every(s => s.srv.listening);
   const url = `http://${HOST}:${ctrlPort}`;
-  const tsHost = hosts.find(h => h !== HOST) || null;
-  const urlTailscale = tsHost ? `http://${tsHost}:${ctrlPort}` : null;
   return {
     started,
     url,
-    urlTailscale,
-    // 给人（尤其给手机）用的那一条：优先 Tailscale，没有就退回回环。
-    //   退回时 URL 是**在本机才打得开**的 —— 调用方若要把它发到手机上，先看 phoneIsTailscale。
-    phoneUrl: urlTailscale || url,
-    phoneIsTailscale: !!urlTailscale,
     urls: hosts.map(h => `http://${h}:${ctrlPort}`),
     note: started
       ? (QRCode ? 'ok' : '缺 qrcode 依赖，只能给原图')
@@ -266,20 +256,15 @@ function qrResult(started) {
 }
 
 // ── 页面 ──────────────────────────────────────────────────────────────────────
-// 这张页面**主要在手机上看**（人要拿另一台设备扫，或者存图后用 QQ 从相册扫）。
-//   ⚠️ 所以两件事是硬要求，不是美化：
+// 这张页面**在 PC 上看**（2026-10-02 拆掉 ② 之后就只有这一条路了：人对着屏幕，用手机扫）。
+//   ⚠️ 手机那条路没了，但下面两件事**照样是硬要求**，不是美化 —— 码最终还是要被**手机相机**
+//   读：对着 PC 屏幕拍。版式糊一点，扫起来就是"扫了没反应"。
+//   ① `<meta name="viewport">` —— 没有它，手机浏览器按 ~980px 的虚拟宽度排版再整体缩小，
 //   ① `<meta name="viewport">` —— 没有它，手机浏览器按 ~980px 的虚拟宽度排版再整体缩小，
 //      二维码实际只占屏宽的 ~40%，糊到扫不动。首版就漏了它（本页原是为 PC 写的）。
 //   ② 尺寸用 vw 而不是固定 px —— 原来写死 520px，在 390px 宽的手机上直接溢出。
 //   码本身要越大越好：截图后走「QQ → 扫一扫 → 从相册选取」时，屏上像素就是最终分辨率。
 function pageHtml() {
-  const hosts = servers.map(s => s.host);
-  const tsHost = hosts.find(h => h !== HOST) || null;
-  const loopUrl = `http://${HOST}:${ctrlPort}`;
-  const phoneUrl = tsHost ? `http://${tsHost}:${ctrlPort}` : loopUrl;
-  const noTailscale = tsHost ? '' :
-    `<div class="warnbox">这个页面<b>没绑上 Tailscale 地址</b>（网卡不在？Tailscale 退了？）——
-      手机打不开。只能在 PC 上看这一屏，用手机扫（一样能扫）。</div>`;
   return `<!doctype html>
 <html lang="zh-CN"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
@@ -301,13 +286,9 @@ function pageHtml() {
   #rqmsg{margin-top:8px;font-size:13px;color:#9be;max-width:92vw;text-align:center;min-height:1.2em}
   #help{margin-top:18px;font-size:12px;color:#8a8a8a;max-width:92vw;line-height:1.7}
   a{color:#9be;word-break:break-all}
-  .warnbox{margin-top:12px;font-size:12px;color:#fc6;max-width:92vw;line-height:1.6;
-           border:1px solid #553;border-radius:6px;padding:8px}
 </style></head><body>
 <h1>cyx (${uin}) 扫码登录</h1>
-<div class="sub">手机 QQ 扫（确认框须显示<b>绘梨衣</b>；扫完切回 lzt 2677900455）<br>
-手机上打开：<a href="${phoneUrl}">${phoneUrl}</a></div>
-${noTailscale}
+<div class="sub">手机 QQ 扫（确认框须显示<b>绘梨衣</b>；扫完切回 lzt 2677900455）</div>
 <div id="wrap"><img id="qr" alt="等待二维码..."></div>
 <div id="st">连接中…</div>
 <button id="rq">清死会话 + 重出码</button>
@@ -455,8 +436,8 @@ function makeHandler() {
 }
 
 /**
- * 起扫码页（幂等：已在跑就直接返回），同时绑**回环 + Tailscale**两张地址。
- * 同步返回 { started, url, urlTailscale, phoneUrl, urls, note, canRequeue }；
+ * 起扫码页（幂等：已在跑就直接返回），绑**回环**这一张地址（2026-10-02 拆掉 ② 之后）。
+ * 同步返回 { started, url, urls, note, canRequeue }；
  * 监听失败只记一行 console，绝不 throw（调用方在健康检查主循环里）。
  *
  * ⚠️ 返回 `started:true` **不代表端口已经听上了**（listen 的回调还没跑）。端口被别人占着时
@@ -488,9 +469,9 @@ function startQrServe({ port = PORT, onRequeue = null, hosts = null, uin: uinOpt
   if (dirOpt) dataDir = dirOpt;
   lastRequeueAt = 0;
 
-  // 绑定地址：回环 + Tailscale（有才绑）。**永远不会有 0.0.0.0**（见文件头「暴露面」）。
-  const ts = tailscaleIPv4();
-  const bindHosts = hosts || [HOST, ts].filter(Boolean);
+  // 绑定地址：**只绑回环**（2026-10-02 拆掉 ②）。`hosts` 只有测试会传；
+  //   无论传什么，**永远不会出现 0.0.0.0**（见文件头「暴露面」）。
+  const bindHosts = hosts || [HOST];
   const handler = makeHandler();
 
   const made = [];
@@ -498,9 +479,10 @@ function startQrServe({ port = PORT, onRequeue = null, hosts = null, uin: uinOpt
     const srv = http.createServer(handler);
     srv.on('error', (e) => {
       console.log(`[qr] ⚠️ 监听 ${h}:${port} 起不来：${e.message}` +
-        (h === HOST ? '（连本机回环都起不来，扫码页等于没有）' : '（手机那条路不通，PC 上仍可用）'));
-      // **只清自己那一份**（同 distill 的 releasePidFor 教训）：一张网卡绑不上
-      //   （Tailscale 退登时最常见的 EADDRNOTAVAIL）不该把回环那条好的也一起丢掉。
+        (h === HOST ? '（连本机回环都起不来，扫码页等于没有）' : '（这张地址没绑上，其余仍可用）'));
+      // **只清自己那一份**（同 distill 的 releasePidFor 教训）：多地址里某一张绑不上
+      //   （EADDRNOTAVAIL 最常见）不该把好的那张也一起丢掉。
+      //   生产上只绑回环 ⇒ 这条分支只有测试注入多地址时才会走到。
       servers = servers.filter(x => x.srv !== srv);
       if (!servers.length) ctrlToken = null;
     });
@@ -511,8 +493,7 @@ function startQrServe({ port = PORT, onRequeue = null, hosts = null, uin: uinOpt
 
   const r = qrResult(true);
   console.log(`[qr] 扫码页已就绪 ${r.urls.join(' + ')}（900×900 重渲染` +
-    `${QRCode ? '' : ' ⚠ 缺 qrcode，只能给原图'}）` +
-    (r.urlTailscale ? '' : ' ⚠ 没找到 Tailscale 地址 —— 手机那条路没开'));
+    `${QRCode ? '' : ' ⚠ 缺 qrcode，只能给原图'}）`);
   return r;
 }
 
@@ -533,6 +514,6 @@ function stopQrServe() {
 
 module.exports = {
   startQrServe, stopQrServe, latestQrContent,
-  verdictOf, tailscaleIPv4, pageHtml,
+  verdictOf, pageHtml,
   PORT, REFRESH_S, STALE_EXTRA_S, REQUEUE_COOLDOWN_MS, QR_URL_LINE_RE,
 };

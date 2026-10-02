@@ -199,3 +199,97 @@ test('fetchHistory 永不抛：连不上就返回 ok:false（健康检查不该�
   assert.equal(r.ok, false);
   assert.equal(typeof r.reason, 'string');
 });
+
+// ── 翻页：一页装不下的掉线窗口（2026-10-02）─────────────────────────────
+// 语义依据是**实测探针**（.scratch/probe-history-paging.js）：`message_seq=N, count=C`
+//   ⇒ 返回**序号 ≤ N 的最近 C 条**；不给 `message_seq` 就是最新 C 条；给 `message_id` **不翻**
+//   （还返回最新一页、且不报错 —— 最坏的那种失败）。所以往回翻 = 传「上一页最老 seq − 1」。
+
+function fakeFetcher(pages) {
+  const calls = [];
+  let i = 0;
+  return {
+    calls,
+    fn: async (opts) => { calls.push(opts); return pages[Math.min(i++, pages.length - 1)]; },
+  };
+}
+const page = (seqs, got) => ({
+  ok: true, got: got === undefined ? seqs.length : got, oldestSeq: seqs.length ? Math.min(...seqs) : null,
+  msgs: seqs.map((s) => ({ sec: s, userId: LZT, text: 'm' + s })),
+});
+
+test('前置：翻页件都在', () => {
+  assert.equal(typeof M.fetchHistoryPaged, 'function', '导出了 fetchHistoryPaged');
+  assert.equal(M.HISTORY_MAX_PAGES, 4, '上限 4 页 = 200 条（有界是硬要求）');
+  assert.equal(typeof M.minSeq, 'function');
+});
+
+test('★ 翻页：一页给不满 ⇒ 服务端到底了，不再翻（也不说"可能还有"）', async () => {
+  const f = fakeFetcher([page([10, 11, 12])]);
+  const r = await M.fetchHistoryPaged({ userId: LZT, port: 1, fetchOne: f.fn });
+  assert.equal(f.calls.length, 1, '★ 给不满一页 ⇒ 到底了，多翻一次纯属白跑');
+  assert.equal(r.exhausted, true);
+  assert.equal(r.capped, false, '★ capped:false = 没拉到的**不存在** ⇒ 上层不许再挂"更早的可能还有"');
+  assert.equal(r.msgs.length, 3);
+});
+
+test('★ 翻页：满页 ⇒ 真的往回翻，游标 = 上一页最老 seq − 1', async () => {
+  const f = fakeFetcher([page(Array.from({ length: 50 }, (_, i) => 1000 + i)), page([960, 961, 962])]);
+  const r = await M.fetchHistoryPaged({ userId: LZT, port: 1, fetchOne: f.fn });
+  assert.equal(f.calls.length, 2, '满页 ⇒ 必须翻第二页（这正是"50 条上限"那个洞的补法）');
+  assert.equal(f.calls[0].beforeSeq, null, '第一页不带游标（= 要最新的）');
+  assert.equal(f.calls[1].beforeSeq, 999, '★ 游标 = 上一页最老 seq − 1（不减 1 会原地踏步，翻出一页重复的）');
+  assert.equal(r.msgs.length, 53, '两页合并');
+  assert.deepEqual(r.msgs.map((m) => m.sec).slice(0, 3), [960, 961, 962], '★ 更老的一页排在前面 ⇒ 合并后仍是升序');
+});
+
+test('★ 翻页：翻到上限就收手 —— 有界，不许因为"服务端还有"一直翻', async () => {
+  // 每页都满、且 seq 一路递减 ⇒ 只有上限能把它停下来。
+  let seq = 100000;
+  const pages = Array.from({ length: 10 }, () => { const p = page(Array.from({ length: 50 }, () => seq--)); return p; });
+  const f = fakeFetcher(pages);
+  const r = await M.fetchHistoryPaged({ userId: LZT, port: 1, fetchOne: f.fn });
+  assert.equal(r.pages, M.HISTORY_MAX_PAGES, '★ 页数被 HISTORY_MAX_PAGES 钉住');
+  assert.equal(f.calls.length, M.HISTORY_MAX_PAGES);
+  assert.equal(r.capped, true, '★ 到上限 ⇒ capped:true，由上层决定要不要对 lzt 说"可能还有更早的"');
+  assert.equal(r.msgs.length, 50 * M.HISTORY_MAX_PAGES);
+});
+
+test('★ 翻页：第 2 页翻挂了 ⇒ 第 1 页照样作数，且把原因带出来', async () => {
+  const f = fakeFetcher([page(Array.from({ length: 50 }, (_, i) => 1000 + i)), { ok: false, reason: '超时（5000ms）' }]);
+  const r = await M.fetchHistoryPaged({ userId: LZT, port: 1, fetchOne: f.fn });
+  assert.equal(r.ok, true, '★ 第 1 页（最新 50 条 = 掉线窗口的主体）到手的部分不许丢');
+  assert.equal(r.msgs.length, 50);
+  assert.equal(r.degraded, '超时（5000ms）', '降级原因要带出去（无声降级是本仓判过的罪）');
+  assert.equal(r.capped, true, '不知道够没够到底 ⇒ 保守当没够');
+});
+
+test('★ 翻页：第 1 页就挂 ⇒ ok:false（上层照旧"这次补不了" + 排续试）', async () => {
+  const f = fakeFetcher([{ ok: false, reason: 'retcode=1200 Direct client not logged in' }]);
+  const r = await M.fetchHistoryPaged({ userId: LZT, port: 1, fetchOne: f.fn });
+  assert.equal(r.ok, false);
+  assert.match(r.reason, /retcode=1200/);
+  assert.deepEqual(r.msgs, []);
+});
+
+test('★ 翻页：拿不到序号就别瞎翻 —— 停在原地并按"可能还有"处理', async () => {
+  // 服务端要是不给 message_seq，编一个游标去翻只会翻出重复页（或者死循环）。
+  const f = fakeFetcher([{ ok: true, got: 50, oldestSeq: null, msgs: [{ sec: 1, userId: LZT, text: 'x' }] }]);
+  const r = await M.fetchHistoryPaged({ userId: LZT, port: 1, fetchOne: f.fn });
+  assert.equal(f.calls.length, 1, '★ 没有游标 ⇒ 不翻第二次');
+  assert.equal(r.capped, true, '不知道自己够没够到底 ⇒ 保守当没够（宁可多一句实话，不可少一句）');
+});
+
+test('★ 翻页：游标按**原始** seq 算 —— 被 normalize 丢掉的纯表情也要算', async () => {
+  // normalize 会丢掉没有正文的消息（纯小黄脸等）。要是拿"清洗后最老那条"当游标，
+  //   游标就指到了后面 ⇒ 翻出来的一页与上一页重叠。这里直接钉 minSeq 的行为。
+  const raw = [
+    { message_seq: 700, time: 1, sender: { user_id: LZT }, message: [{ type: 'face', data: { id: 1 } }] }, // 纯表情 ⇒ normalize 后没有
+    { message_seq: 701, time: 2, sender: { user_id: LZT }, message: [{ type: 'text', data: { text: '在吗' } }] },
+  ];
+  assert.equal(M.minSeq(raw), 700, '★ 最老那条没有正文，游标仍必须是 700');
+  assert.deepEqual(raw.map(M.normalize).filter(Boolean), [{ sec: 2, userId: LZT, text: '在吗' }],
+    '前提：清洗确实丢掉了那条（所以游标不能按清洗后的列表算）');
+  assert.equal(M.minSeq([]), null);
+  assert.equal(M.minSeq([{ time: 1 }, { message_seq: 0 }]), null, '拿不到 / 非法序号 ⇒ null（不编一个）');
+});

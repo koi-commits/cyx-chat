@@ -6,7 +6,10 @@
 //     ① token 抽得对（语义不能被悄悄改坏）
 //     ② **页面/接口一个字都不泄 token**（它等同登录凭据，见文件头 ②）
 //     ③ 真的重渲染成了 900×900（不是"我以为渲染了"）
-//     ④ 【2026-09-28 加】页面在**手机**上真的能用（viewport / 尺寸 / 不承诺换码时间）
+//     ④ 【2026-09-28 加】页面本身读得顺（viewport / 尺寸 / 不承诺换码时间）
+//        —— ② 拆除后这页**只在 PC 上打开**，"手机打开它"那条路没了（见文件头「暴露面」与
+//        docs/cyx-chat-pitfalls.md 的 `## 2026-10-02 ★ 拆掉 ②`）；但"手机相机照着屏幕扫"
+//        仍然要求码大、字大、别承诺换码时间，所以这几条断言照旧成立、留着不撤。
 //     ⑤ 【2026-09-28 加】「清死会话 + 重出码」这个**会动手**的口子：口令、只 POST、冷却、没回调时不给按
 //        —— 按钮改成这个语义之后，"能不能按"就**得两件事都齐**：能重启 **且** 能清死会话。
 //        只齐一半 = 一个点下去稳定报错的钮（本页原则就是"不给点了没反应的钮"），C⑤' 钉这一档。
@@ -17,10 +20,12 @@
 //        一次误清 = 一次人工扫码（写这条时正撞上：本测试跑一遍就会把它改掉）。
 //
 // 用法（在 cyx-chat/ 下）：node memory/qr-serve.test.js
-// 注意：partB~D 会真起 HTTP 服务。**一律显式传 hosts，绝不让它去绑真的 Tailscale 地址** ——
-//   测试机上也开着 Tailscale，让测试把扫码页挂到 tailnet 上不是好习惯（哪怕只活几百毫秒）。
-//   要测多网卡就用 127.0.0.2（Windows 上整个 127/8 都是回环，实测可绑）+ 203.0.113.7
-//   （TEST-NET-3，实测 EADDRNOTAVAIL）—— 后者是**确定性**的绑不上，用来注入"掉一张网卡"。
+// 注意：partB~D 会真起 HTTP 服务，**一律显式传 hosts**（都落在回环段）。生产上 startQrServe
+//   现在**只绑 127.0.0.1**（②「随手救」那条 Tailscale 绑定 2026-10-02 已拆，见 qr-serve.js 文件头
+//   「暴露面」），所以传 hosts 不再是"为了别把页面挂上 tailnet"，而是为了走**多地址 / 掉一张网卡**
+//   那两条分支：机制还在（一个地址一个 server，坏的那张只清自己那一份），只是生产上恒为单元素、
+//   只有测试会走到。多出来的那张用 203.0.113.7（TEST-NET-3，实测 EADDRNOTAVAIL）—— 它是
+//   **确定性**的绑不上，用来注入"掉一张网卡"。
 
 const fs = require('fs');
 const os = require('os');
@@ -29,7 +34,7 @@ const vm = require('vm');
 
 const {
   latestQrContent, startQrServe, stopQrServe,
-  verdictOf, tailscaleIPv4, REFRESH_S, STALE_EXTRA_S, REQUEUE_COOLDOWN_MS,
+  verdictOf, REFRESH_S, STALE_EXTRA_S, REQUEUE_COOLDOWN_MS,
 } = require('./qr-serve');
 const { DEFAULT_DATA_DIR: LLBOT_DATA_DIR } = require('./dead-session-detect');
 
@@ -123,9 +128,9 @@ function partA() {
   }
 }
 
-// ══ A'. 纯函数：码龄结论 + Tailscale 识别 ═══════════════════════════════
+// ══ A'. 纯函数：码龄结论 ═══════════════════════════════════════════════
 function partAp() {
-  console.log('════ A\'. 码龄结论 与 Tailscale 识别（纯函数）════\n');
+  console.log('════ A\'. 码龄结论（纯函数）════\n');
 
   // —— 换码周期这条线：REFRESH_S 走过两次错。
   //    第一次取 181（"实测稳定 181s"，来源不可考，后被改成 122）；第二次取 122+40=162 ——
@@ -146,27 +151,11 @@ function partAp() {
   check('   A\'① 没有码可判时是 unknown，不是 fresh（不许把"没拿到码"说成"码很新"）',
     [verdictOf(-1), verdictOf(null), verdictOf(undefined)], ['unknown', 'unknown', 'unknown']);
 
-  // —— Tailscale 按**网段**认（100.64.0.0/10），不是按网卡名。合成网卡表，不依赖本机真有 Tailscale。
-  const ifaces = {
-    '以太网': [{ family: 'IPv4', address: '192.168.1.9', internal: false }],
-    Mihomo: [{ family: 'IPv4', address: '198.18.0.1', internal: false }],
-    'Loopback': [{ family: 'IPv4', address: '127.0.0.1', internal: true }],
-  };
-  check('   A\'② 表里没有 Tailscale 段 ⇒ null（不是硬塞一个别的网卡）', tailscaleIPv4(ifaces), null);
-  check('   A\'② 有 100.76.205.5 ⇒ 认出来',
-    tailscaleIPv4({ ...ifaces, Tailscale: [{ family: 'IPv4', address: '100.76.205.5', internal: false }] }),
-    '100.76.205.5');
-  check('   A\'② 段的两个端点都在（100.64.0.1 / 100.127.255.254）',
-    [tailscaleIPv4({ a: [{ family: 'IPv4', address: '100.64.0.1', internal: false }] }),
-      tailscaleIPv4({ a: [{ family: 'IPv4', address: '100.127.255.254', internal: false }] })],
-    ['100.64.0.1', '100.127.255.254']);
-  check('   A\'② 段外的不认（100.63.255.255 / 100.128.0.1 / 10.0.0.1）',
-    [tailscaleIPv4({ a: [{ family: 'IPv4', address: '100.63.255.255', internal: false }] }),
-      tailscaleIPv4({ a: [{ family: 'IPv4', address: '100.128.0.1', internal: false }] }),
-      tailscaleIPv4({ a: [{ family: 'IPv4', address: '10.0.0.1', internal: false }] })],
-    [null, null, null]);
-  check('   A\'② IPv6 那类不给 IPv4 结果（family 过滤）',
-    tailscaleIPv4({ a: [{ family: 'IPv6', address: '100.64.0.1', internal: false }] }), null);
+  // ⚠️ 这里原本有一整组 A'② —— 测 `tailscaleIPv4()` 按**网段**（100.64.0.0/10）认 Tailscale 网卡，
+  //   那是 ②「随手救」的底座。**2026-10-02 随 ② 一起删了**：函数本身已不在 qr-serve.js 里，
+  //   断言跟着走是必然的（留着会连 require 都过不去）。
+  //   ⚠️ 别以为"删测试 = 少了一层保护"而把它加回来：它保护的那条路（把扫码页挂上 tailnet）
+  //   现在**不该存在**。谁要恢复，先看 docs/cyx-chat-pitfalls.md 的 `## 2026-10-02 ★ 拆掉 ②`。
   console.log('');
 }
 
@@ -198,8 +187,17 @@ async function partB() {
   check('   B③ 首页 200 且是 html', /^<!doctype html>/i.test(page.trim()), true);
   check('   B③ 首页**不含** token（无 api.2dcode.biz、无 data= 键）',
     { a: page.includes('api.2dcode.biz'), b: /\bdata=/.test(page) }, { a: false, b: false });
-  check('   B③ 首页给的是**人话操作指引**（含 127.0.0.1 与扫码提示）',
-    page.includes('127.0.0.1') && page.includes('扫码'), true);
+  // ⚠️ 这条原来是 `page.includes('127.0.0.1') && page.includes('扫码')`，而那个 `127.0.0.1` 是
+  //   **被"手机上打开：<a href=…>"那一行捎带印出来的**（没绑 Tailscale 时 phoneUrl 就退回回环）。
+  //   ⇒ 老断言一直在为一个副产物背书，根本不是它自己说的"人话操作指引"。② 拆掉之后那行没了，
+  //   `127.0.0.1` 随之消失 —— 红的不是页面变差了，是**断言写错了对象**。
+  //   现在改钉真正的指引：怎么说扫码 + 那个会动手的钮叫什么名字（这两样才是页面上要读到的东西）。
+  check('   B③ 首页给的是**人话操作指引**（怎么扫 + 按钮叫什么）',
+    page.includes('手机 QQ 扫') && page.includes('清死会话 + 重出码'), true);
+  // B③ 反向，也是 ② 拆除的**正面证据**：页面上不该再出现任何 Tailscale 段地址。
+  //   （正向断言"含 127.0.0.1"管不住这个 —— 它只能证明有个地址，证不了"没有第二个"。）
+  check('   B③ 页面上不再出现 Tailscale 段地址（② 拆干净了的正面证据）',
+    /100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7])\./.test(page), false);
 
   // B③' 【手机可用性】—— 这张页面主要是**在手机上看**的，两条硬要求：
   //   ① 没有 viewport meta 时，手机按 ~980px 虚拟宽度排版再整体缩小，码只占屏宽 ~40%，扫不动；
@@ -460,33 +458,27 @@ function partE() {
   check('   E② 不再有手写的"打开 ${qr.url} 用手机 QQ 扫"（拷贝漂移的源头）',
     W.includes('打开 ${qr.url} 用手机 QQ 扫'), false);
 
-  // E②' scanHint 是纯函数（只吃 qr），所以能抽出来**真跑** —— 看它给手机用户的话对不对。
-  //   没绑上 Tailscale 那一支尤其要紧：那种情况下给一个手机上必然打不开的链接，比不给更坏
-  //   （人会在手机上反复试，而真正该做的是对着 PC 屏幕扫）。
+  // E②' scanHint 是纯函数（只吃 qr），所以能抽出来**真跑** —— 看它说给人的那句话对不对。
+  //   ⚠️ **2026-10-02（② 拆除）之后它只剩一支**：扫码页只绑回环 ⇒ 只有"在 PC 上打开"这一条路，
+  //   原来另一支（手机上的 Tailscale 地址）连同它的兜底话"手机上打不开"一起删了。
+  //   所以这里断言的形状也变了：不再是"两支各点名一次按钮"，而是**一支，且不许再冒出手机那条路**。
+  //   （原来那种"两支都要点名"的写法是为了防 OK_RE 式拷贝漂移；单支之后那份风险在结构上消失，
+  //    取而代之下面第三条 —— 防的是有人照旧记录把它抄回来。）
   const mh = W.match(/function scanHint\(qr\) \{[\s\S]*?\n\}/);
   const hint = mh ? new Function(`${mh[0]}\nreturn scanHint;`)() : null;
   if (!hint) {
     console.log('❌    E②\' 抽不出 scanHint —— 行为断言做不了（函数结构变了？）');
     failed++;
   } else {
-    const ts = { url: 'http://127.0.0.1:3099', urlTailscale: 'http://100.76.205.5:3099', phoneUrl: 'http://100.76.205.5:3099' };
-    const h1 = hint(ts);
-    check('   E②\' 有 Tailscale 时：把手机那条地址说给人，且说到那个按钮',
-      h1.includes('http://100.76.205.5:3099') && h1.includes('清死会话 + 重出码'), true);
-    check('   E②\' 有 Tailscale 时不说"手机上打不开"', h1.includes('手机上打不开'), false);
-
-    const h2 = hint({ url: 'http://127.0.0.1:3099', urlTailscale: null, phoneUrl: 'http://127.0.0.1:3099' });
-    check('   E②\' 没 Tailscale 时**如实说**手机上打不开（别给个必然打不开的链接）',
-      h2.includes('手机上打不开'), true);
-    check('   E②\' 没 Tailscale 时不把回环地址伪装成"手机上打开"',
-      h2.includes('手机上打开'), false);
-    // ⚠️ 两个分支都要点名**当前**那个按钮。只测一支、或只查"有一支提到"是不够的：
-    //   scanHint 有两个 return，改名时漏掉一支 ⇒ 那一支把人指向一个页面上不存在的按钮
-    //   （本仓的 OK_RE 就这么漂过一整天）。两条分开断言，哪一支漏了都点得出来。
-    check('   E②\' 有 Tailscale 那一支点名当前的按钮「清死会话 + 重出码」',
-      h1.includes('清死会话 + 重出码'), true);
-    check('   E②\' 没 Tailscale 那一支**也**要点名它（漏一支 = 那份拷贝已经漂了）',
-      h2.includes('清死会话 + 重出码'), true);
+    const h = hint({ url: 'http://127.0.0.1:3099', urls: ['http://127.0.0.1:3099'] });
+    check('   E②\' 说给人的地址就是 `qr.url` 那张（唯一还绑着的那张）',
+      h.includes('http://127.0.0.1:3099'), true);
+    check('   E②\' 点名当前的按钮「清死会话 + 重出码」（页面上按钮一改名，这里就红）',
+      h.includes('清死会话 + 重出码'), true);
+    // "用手机 QQ 扫"是**照屏幕扫**，留着；被拆掉的是"手机上**打开**这个页面"那条路 ——
+    //   它给的是个手机必然打不开的链接，比不给更坏（人会在手机上反复试）。
+    check('   E②\' 不再出现"手机上打开 / 打不开"那条路（② 已拆，给不出去的链接不如不给）',
+      /手机上(打开|打不开)/.test(h), false);
   }
 
   // E③ 人工那档必须**绕过冷却闸门**，否则"15 分钟内刚自动重启过"这个窗口里按钮点了没反应

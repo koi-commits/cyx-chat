@@ -28,7 +28,7 @@ const { startQrServe, stopQrServe } = require('./qr-serve');
 // 「只在状态变化时写一行」的去重器（2026-09-20）—— 两处自愈日志共用同一份，见 log-once.js 文件头。
 const { makeLogOnce } = require('./log-once');
 const { downText } = require('./notify-mail');   // 只剩 downText —— 邮件通道 2026-10-02 取消（见该文件头）
-const { parseLztWatermarkMs, pickMissed, isTruncated, buildReplayText, fetchHistory, HISTORY_COUNT } = require('./msg-history');
+const { parseLztWatermarkMs, pickMissed, isTruncated, buildReplayText, fetchHistoryPaged, HISTORY_COUNT } = require('./msg-history');
 const { checkTokenBinding, DEFAULT_TOKEN_PATH: LLBOT_TOKEN_PATH, nextAskAt, BINDING_RETRY_MS } = require('./token-binding');
 // 2026-09-19 新增两套判据（同样外置 + 回归测试 require 同一份）：
 //  · agent-liveness —— 「cyx 的 claude 是在干活还是真卡死」。旧判据拿"3 分钟没回复"当死锁，
@@ -380,77 +380,28 @@ function appendToLog(pair) {
   return true;
 }
 
-// === ③「不白等」：断线注记 ===
-// 登回来时往对话日志里插一行 **系统**，记下"他断了多久 / 这期间漏了没有"。
-//   ⚠️ 订正（2026-09-28 晚，见 ③'）：这一行**到不了当场醒着的他** —— 被 **resume** 的 session
-//   （`reset_on_idle_mins=360`）不重读日志末尾 200 行，它只在**下次新会话启动**时才被读到。
-//   它保住的是"日志里留着真相"（L0/L2 层）；要让他**当场**开口说"我刚才断了 44 分钟"
-//   （而不是装作无事发生 —— 他那边是悬着的：发了消息没人回，不知道是我不在还是我不理），
-//   靠的是下面 ③' 那条投递。
+// === ④「不丢话」的回补：把漏掉的 lzt 消息**按原始时刻**写回对话日志 ===
+// 说话人仍是 **lzt** —— 那是他真说过的话，原样补录，不是伪造对话（红线）。
 //
 // 为什么走对话日志、**不走 filter 的 :3003 inject**：inject 落的是 cc-connect 的 `qq:0` 系统会话
-//   （s56），跟 lzt 那条通道（s58）不是同一个 Claude 会话 —— 注到那儿 cyx 根本读不到，
+//   （s56），跟 lzt 那条通道（s58）不是同一个 Claude 会话 —— 补到那儿 cyx 根本读不到，
 //   反而会把 s56 撑成"用户消息堆积"（2026-09 那次 watch 误报卡死循环就是这么来的）。
+// 补进去**不计入 checkpoint.unDistilled** —— 那个计数是"有多少轮对话待提炼"的触发量；
+//   回补的这几条本来就会被 distill 读到（它们就是 lzt 的对话），不差这一次提前触发。
 //
-// 说话人用 **系统**，不用 lzt/cyx：这两行是 distill 的原料，冒充谁说话都是伪造对话（红线）。
-// 也**不计入 checkpoint.unDistilled** —— 那个计数是"有多少轮对话待提炼"的触发量，
-//   注记不是对话；算进去只会让提炼提前跑、白烧配额。
-// ③ 的措辞 —— 两种投递**共用这一份**：日志注记（进 cyx 的长期上下文）+ ③' 的 /replay 投递。
-//   ⚠️ 措辞红线（2026-09-28）：**不许写"这期间的消息他看不到 / 收不到 / 丢了"**。
-//   这条注记是要**进 cyx 的上下文**的 —— 他读了会用自己的嘴转述给 lzt；一句经他的口说出来的断言，
-//   就从"我们的猜测"变成"cyx 亲口说的"。⑤ 的结论是「服务端**存着**、但**从不主动推**」
-//   （4 次受控观测，间隔 18s–4m55s），所以「没接到」是事实、「丢了」不是。而 ④ 落地后连
-//   「没接到」也不再是终点 —— 能捞回来，于是只说**已经补上了**。
-//   三段：missed=null（拉历史失败，不知道有没有漏）→ 老话术，交给 cyx 自己开口问；
-//         []（扫过、一条没漏）→ 明说"没发过" **且**让他主动提一句（③ 要的就是"他开口"）；
-//         [N]（扫过、漏了 N 条）→ 说清"已经补在下面了"，直接回（lzt 2026-09-28 定的措辞）。
-function outageTail(missed, opts = {}) {
-  if (missed === null) {
-    return '上线后主动提一句，问问 lzt 有没有发过什么，别让他以为自己被晾着。';
-  }
-  if (!missed.length) {
-    return 'lzt 这段没发过消息 —— 上线后主动跟 lzt 提一句自己刚断了一会儿，别装作无事发生。';
-  }
-  return `这期间 lzt 发过 ${missed.length} 条，已经补在下面了，直接回` +
-    `${opts.truncated ? '（更早的可能没拉全）' : ''}。`;
-}
-
-function appendOutageNote(downMs, missed = null, opts = {}) {
+// ⚠️ 一次原子写：同文件连写两次、第 2 次 rename 必 EPERM（本仓老坑）。
+function appendMissedEntries(missed) {
   const now = new Date();
   const p = (n) => String(n).padStart(2, '0');
-  const ts = `${now.getFullYear()}-${p(now.getMonth()+1)}-${p(now.getDate())} ${p(now.getHours())}:${p(now.getMinutes())}`;
-  const dur = downText(downMs) || '掉线了一段（起点 watch 没看到，所以报不出多久）';
-  // 措辞住在 outageTail 里（日志注记与 ③' 的投递共用同一份，别再在这里写第二份）
-  let entry = `[${ts}] **系统**: cyx ${dur}，刚刚才登回来。这期间他不在线上，回不了消息 —— ${outageTail(missed, opts)}\n`;
-  // 回补：按**每条被发出来的原始时刻**写回 lzt 那几行 —— 日志里因此会出现"时间倒着走"的一小段
-  //   （注记落在 now、补的落在几小时前），上面那句「已经补在下面了」说的就是它。
-  //   ⚠️ 必须与注记**同一次原子写**：同一文件连写两次、第 2 次 rename 必 EPERM（本仓老坑）。
+  // 按**每条被发出来的原始时刻**写回 —— 日志里因此会出现"时间倒着走"的一小段
+  //   （回补落在几小时前）；紧随其后的 /replay 会把这几条一起递给他。
+  let entry = '';
   for (const m of (missed || [])) {
     const d = new Date(m.sec * 1000);
     entry += `[${d.getFullYear()}-${p(d.getMonth()+1)}-${p(d.getDate())} ` +
       `${p(d.getHours())}:${p(d.getMinutes())}] **lzt**: ${m.text}\n`;
   }
   return appendEntryToConvLog(entry, now);
-}
-
-// === ③'「不白等」的真正投递：把同一句注记**经 /replay 当场递给 cyx**（2026-09-28 lzt 定）===
-// 为什么光写日志不够（09-28 现场实测，这是本功能的**前提被推翻**）：
-//   cc-connect 的 session 是**续接**的（`reset_on_idle_mins = 360`），而**续接的会话不会重读 L2 常驻**
-//   —— 那 200 行对话日志只在会话**启动**时加载一次 ⇒ 注记躺在那儿他看不见。
-//   证据：16:38 lzt 发消息，cyx 回得像什么都没发生（session 文件 16:01→16:38 只涨 599 字节 =
-//   一次对话回合，不是重载）；而 16:01 那次他**说了**「刚才是真掉了一会儿」—— 那条回放是
-//   **演练脚本**（`.scratch/replay-preamble-test.js`）经**同一个 /replay 端点**投的，**不是生产 ④-B**
-//   （2026-09-28 收口时订正：health.log 里 15:42:57 与 16:35:47 之间**没有任何 red → green**，
-//   ④ 根本没机会跑；且生产投递必留注记，而对话日志 15:42–16:35 之间一条都没有）。
-//   ⇒ **回放能到他那，日志注记到不了** —— 这条结论与"谁投的"无关：走的是同一个端点。
-//   于是"一条没漏"那一档（=没有回放可搭车）必须自己投一条。
-//
-// ⚠️ 这条**填在 lzt 的消息槽里**（filter buildUserMessage 用 userId=lzt 造一条入站）⇒ 必须自带
-//   「这是系统说的」框，否则就是拿系统的话冒充 lzt 的话（红线，与日志注记用 `**系统**` 说话人同一个理由）。
-//   与 ④-B 一样走 /replay：**不经 LLBot、不进服务端历史**，也就不会被我们自己回放回去。
-function outageNoteReplay(ms, missed, opts = {}) {
-  const dur = downText(ms) || '掉线了一段（起点 watch 没看到，所以报不出多久）';
-  return `（系统：cyx ${dur}，刚刚才登回来。这期间他不在线上，回不了消息 —— ${outageTail(missed, opts)}）`;
 }
 
 // === ④「不丢话」：把掉线窗口里漏掉的 lzt 消息捞回来 ===
@@ -460,7 +411,7 @@ function outageNoteReplay(ms, missed, opts = {}) {
 //   「不推」那一半只能我们自己补。
 //
 // 两步，缺一不可（这是 ④ 最关键的一条发现）：
-//   A 回补对话日志 —— 按**原始时刻**写回去（appendOutageNote 现在一次原子写同时落注记 + 那几行）；
+//   A 回补对话日志 —— 按**原始时刻**写回去（appendMissedEntries，一次原子写补上那几行）；
 //   B 回放给 cyx  —— **光补日志他不会回**：他是"一直醒着"的，session 里已有自己的上下文，
 //      不会中途重读日志（日志只在会话启动时当 L2 常驻加载一次）。只做 A 的话，那几条要等他
 //      下次开新会话才被看见，而那个由 reset_on_idle_mins 决定，可能是几小时。
@@ -474,12 +425,33 @@ function outageNoteReplay(ms, missed, opts = {}) {
 //   登录态刚转绿那几秒，OneBot 的协议客户端还没完全就绪，`get_friend_msg_history` 会直接回
 //   `retcode=1200 Direct client not logged in`。实证：归档日志里那次失败就紧跟在一行 `red → green`
 //   后面几秒；而**客户端稳定时它秒回**（只读探针实测 1.2s / 50 条，同一晚）。失败**不重试**的代价
-//   是 ④ 整个作废：lzt 那几条既不进日志、也不回放，只剩一句"问问 lzt"。
+//   是 ④ 整个作废：lzt 那几条既不进日志、也不回放，静默丢掉。
 //   ⚠️ 这是**押注不是解药**：样本只有一负（16:35 拉失败）一正（20:19 拉成功），窗口多长没人量过。
 //     退避 5/15/40s（累计 ~60s，加每轮硬超时最坏 ~75s）——上限是有意的：这段静默期里 cyx 一个字
 //     都没说，宁可过了一会儿诚实地说"不知道"，也不要让他沉默几分钟。
 //   ⚠️ 别在函数里再写一份退避字面量（本仓"同一判据两份拷贝、只改一份 = 没改"的老病）。
 const HISTORY_RETRY_DELAYS_MS = [5000, 15000, 40000];
+
+// === ④ 的两处补（2026-10-02）：失败要留痕、要能自己再试 ===
+// 那两个洞都是"漏了以后没人知道、也不会再试"：
+//   洞 1 拉历史失败 —— recoverMissed 只挂在「红→绿」和 watch 启动两处，而**下一个转绿可能永远不来**
+//     （登录态一直绿着）。今天 16:31 那次四次全挂，是靠 17:20 又被顶号、又造出一次转绿才补上的
+//     —— 那是运气，不是设计。
+//   洞 2 A 成了、B 没成 —— A（补日志）先做、水位线随即前进；B 那次 /replay 要是没投出去，
+//     那几条就永远停在"日志里有、cyx 没见过"，得等他自己开新会话（可能几小时）。
+// 补法：两个内存待办，挂在**健康检查那一轮**上（不新开定时器 —— 本仓已有"setInterval 的 async
+//   回调会叠起来跑"的坑，多一个定时器就多一处要防的叠）。
+//   ⚠️ **重试天生幂等**：水位线只在消息真写进日志时才前进 ⇒ 续试要么捞到新的、要么什么都不做。
+//   ⚠️ 待办只在内存里、重启就没了 —— 这是**故意**的：watch 重启本来就会走一遍 firstLook 那支，
+//     水位线没动过，同一个窗口重捞一遍即可，用不着把它落盘（落盘反而多一份要跟水位线对账的状态）。
+const RECALL_RETRY_MS = 10 * 60 * 1000;      // 拉失败后多久自己再试一次
+const RECALL_MAX_ATTEMPTS = 3;               // 含转绿那一次；超了就放弃并喊人
+const REPLAY_RETRY_MS = 60 * 1000;           // /replay 没投出去的接下来多久重投
+const REPLAY_MAX_ATTEMPTS = 3;
+
+let pendingRecall = null;        // { ms, attempt, nextAt } —— 拉历史失败，等续试
+let pendingReplayBatch = null;   // { texts, count, attempt, nextAt } —— 回放没投出去，等重投
+let missedRecallBusy = false;    // 同一时刻只许一轮在跑（重叠会把待办互相覆盖掉）
 
 async function fetchHistoryWithRetry(opts) {
   let last = null;
@@ -488,7 +460,10 @@ async function fetchHistoryWithRetry(opts) {
       console.log(`[watch] 漏话回收：拉服务端历史失败（${last.reason}）→ ${HISTORY_RETRY_DELAYS_MS[i - 1] / 1000}s 后重试（第 ${i}/${HISTORY_RETRY_DELAYS_MS.length} 次）`);
       await new Promise((r) => setTimeout(r, HISTORY_RETRY_DELAYS_MS[i - 1]));
     }
-    const h = await fetchHistory(opts);
+    // 翻页拉（2026-10-02）：一页 50 条装不下的掉线窗口往回多够几页（上限见 HISTORY_MAX_PAGES）。
+    //   退避重试**套在整把翻页上**，不是每页各退各的 —— 重试的意义是"登录刚转绿那几秒
+    //   OneBot 还没挂上"这个整体状态，逐页退避只会把一次拉取拖成一分钟。
+    const h = await fetchHistoryPaged(opts);
     if (h.ok) {
       // 重试成功要留痕：否则"这条注记为什么晚了一分钟"在日志里无从解释（本仓判过"无声 return/无声重试"的罪）。
       if (i > 0) console.log(`[watch] 漏话回收：第 ${i} 次重试拉到了（那几秒的竞态自己好了）`);
@@ -499,12 +474,16 @@ async function fetchHistoryWithRetry(opts) {
   return last;
 }
 
-async function recoverMissed({ ms, notable }) {
+async function recoverMissed({ ms, attempt = 1 }) {
+  // 新的一轮（转绿那一刻 / watch 启动 / 续试）作废掉**旧的**续试排程：这一轮的水位线更新，
+  //   而且 attempt 从这里重新数。⚠️ 必须写在开头 —— 下面失败分支会自己再排一次，
+  //   排完再清就等于把自己刚排的那次抹掉（"读到自己刚写的值"这类错本仓出现过）。
+  pendingRecall = null;
   // 硬超时在 fetchHistory 里 —— 健康检查每分钟一轮，卡住的连接会一轮压一轮地叠起来。
   const h = await fetchHistoryWithRetry({ userId: Number(qq.lzt), count: HISTORY_COUNT, port: ports.llbot });
   // 拉失败 ⇒ missed **保持 null**（"不知道"），**不许退化成 `[]`** —— 那会被写成"他没发过消息"，
-  //   把未知说成已知（旧写法靠一句 `if (!h.ok) { … appendOutageNote(ms, null); return; }` 的提前返回
-  //   守住同一件事；现在换成"失败分支不碰 missed"，判据与被判的数据在同一处）。
+  //   把未知说成已知（旧写法靠一句提前 return 守住同一件事；现在换成"失败分支不碰 missed"，
+  //   判据与被判的数据在同一处）。
   let missed = null;
   let truncated = false;
   if (h.ok) {
@@ -518,33 +497,117 @@ async function recoverMissed({ ms, notable }) {
     try { logText = fs.readFileSync(getActiveLogPath(), 'utf8'); } catch { /* 首次运行还没有日志文件 */ }
     const wm = Math.max(parseLztWatermarkMs(logText), pendingLztMs());
     missed = pickMissed(h.msgs, wm, Number(qq.cyx));
-    truncated = isTruncated(h.msgs, wm, HISTORY_COUNT);
+    // 截断 = 「翻到了上限、而手上最老那条仍比水位线新」两个条件**同时**成立。
+    //   `h.capped === false` 表示服务端已经被我们翻到底了 ⇒ 没拉到的根本不存在，
+    //   不许再说"更早的可能还有"（那是句假安慰，演练里他真照着说过"一条没少"）。
+    truncated = h.capped === true && isTruncated(h.msgs, wm, HISTORY_COUNT);
+    if (h.degraded) {
+      console.log(`[watch] 漏话回收：往回翻页中途失败（${h.degraded}）→ 只用已拉到的 ${h.msgs.length} 条（共 ${h.pages} 页）`);
+    }
   } else {
-    console.log(`[watch] 漏话回收：拉服务端历史失败（${h.reason}）→ 注记降级成"不知道"，消息到没到交给 cyx 自己问`);
+    console.log(`[watch] 漏话回收：拉服务端历史失败（${h.reason}）→ 这次补不了`);
+    // 失败要留痕、也要自己排下一次（洞 1）。此前它只 console.log 一行就完了，
+    //   而 console 只活在 watch 那个最小化窗口里 —— 关掉就没人知道 ④ 这次没做成。
+    scheduleRecallRetry({ ms, attempt, reason: h.reason });
   }
 
   const hasMissed = !!(missed && missed.length);
 
-  // 短于阈值的抖动**且**一条没漏 ⇒ 什么都不做（几十秒就往 cyx 上下文插一行、再投一条给他，都是纯噪音）。
-  //   但漏了消息就不一样：那说明 lzt 白等了，必须让 cyx 知道 —— 这一支**不看阈值**。
-  if (!notable && !hasMissed) return;
+  // 没漏就什么都不做 —— 水位线自限（watch 每次重启都会走一遍，白跑一轮而已）。
+  if (!hasMissed) return;
 
-  appendOutageNote(ms, missed, { truncated });
+  // 两步，缺一不可：
+  //   A 回补对话日志（按**原始时刻**写回去）；
+  //   B 合并成一条回放给 cyx —— **光补日志他不会回**：他是"一直醒着"的，session 里已有自己的
+  //     上下文，不会中途重读日志（日志只在会话启动时当 L2 常驻加载一次）。只做 A 的话，那几条
+  //     要等他下次开新会话才被看见，而那个由 reset_on_idle_mins 决定，可能是几小时。
+  appendMissedEntries(missed);
+  console.log(`[watch] 漏话回收：捞到 ${missed.length} 条（${truncated ? '可能还有更早的' : '已拉全'}）→ 已回补日志，接着投回放`);
+  const text = buildReplayText({ downMs: ms, missed, truncated, downText });
+  // B 步单独一个**可重试**的出口（洞 2）：A 已经把日志补上、水位线也前进了 ⇒ B 这一投要是失败，
+  //   没有任何东西会再捞它们一次（水位线已经越过）。所以交给一个自己会重投的出口。
+  await deliverReplay({ text, count: missed.length, attempt: 1 });
+}
 
-  // ③'：注记与回放**都要投**给 cyx（只写日志他读不到，见 outageNoteReplay 的注释）。
-  //   一条没漏 ⇒ 投注记本身（buildReplayText 那套"下面是消息"在这里没有下文）；
-  //   漏了话 ⇒ 投 ④ 的合并回放，它 head 里本来就写着"cyx 刚登回来"。
-  //   ⚠️ **两个分支共用这一个 postReplay 调用点**：filter 的 pendingReplay 只有**一个槽位**
-  //     （cc-connect 不在时缓存待投），投两次会把前一条挤掉 —— 一次恢复只许投一条。
-  const text = hasMissed
-    ? buildReplayText({ downMs: ms, missed, truncated, downText })
-    : outageNoteReplay(ms, missed, { truncated });
-  const r = await postReplay(text);
-  console.log(hasMissed
-    ? `[watch] 漏话回放 ${missed.length} 条（${truncated ? '可能还有更早的' : '已拉全'}）→ ${r}`
-    // ⚠️ 拉历史失败时 missed=null 走的**也是**这条 —— 若这里写死"没漏话"，日志就把未知写成了已知
-    //    （2026-09-28 自己写完就发现：文案改了一句，日志那行还是同一个形状）
-    : `[watch] 断线注记已投给 cyx（${missed === null ? '⚠️ 拉历史失败：漏没漏不知道' : '这期间没漏话'}）→ ${r}`);
+// 洞 1 的出口：拉历史失败 → 排一次续试；试满就放弃 + **喊人**（喊 ko'i，不是 lzt）。
+function scheduleRecallRetry({ ms, attempt, reason }) {
+  const now = Date.now();
+  const stamp = new Date(now).toLocaleString('zh-CN', { timeZone: 'Asia/Shanghai' });
+  if (attempt >= RECALL_MAX_ATTEMPTS) {
+    pendingRecall = null;
+    writeHealthLog(`[${stamp}] 🔴 漏话回收：拉服务端历史连续 ${attempt} 次失败（${reason}）→ 放弃自动续试`
+      + `（这段窗口里 lzt 要是发过消息，日志里不会有、cyx 也看不到）\n`);
+    notifyDesktop('cyx 的漏话没捞回来',
+      `拉服务端历史连续 ${attempt} 次失败（${reason}）。掉线那段他要是发过消息，得手动补一次。`);
+    return;
+  }
+  pendingRecall = { ms, attempt: attempt + 1, nextAt: now + RECALL_RETRY_MS };
+  writeHealthLog(`[${stamp}] ⚠️ 漏话回收：拉服务端历史失败（${reason}）→ ${Math.round(RECALL_RETRY_MS / 60000)} 分钟后自动续试`
+    + `（第 ${attempt}/${RECALL_MAX_ATTEMPTS} 次；此前这一档只进 console，看着像"从来没跑过"）\n`);
+}
+
+// 洞 2 的出口：把合并好的回放投给 cyx，投不出去就排队重投。
+//   ⚠️ 成败看 filter 的**回执**（不是有没有抛异常 —— postReplay 永不抛，一切失败都归到字符串里）：
+//     `delivered` = 已投给 cyx；`queued` = cc-connect 不在、filter 缓存着等重连后投 —— 两种都算交接成功。
+//     其余（error / timeout / 空回执）才算没投出去。
+//   ⚠️ 判据写成**白名单**：filter 以后加新状态（比如 `throttled`）时，宁可这边多投一次，
+//     也不要默认它能到 —— 这条路上"以为送到了"的代价是那几条永远没人再管。
+async function deliverReplay({ text, count, attempt = 1 }) {
+  // 手上可能还压着上一条没投出去的 —— 并进来一起投：filter 的 pendingReplay 只有**一槽**，
+  //   分两次投会把前一条挤掉，而两条都是 cyx 该看见的。
+  const texts = (pendingReplayBatch ? pendingReplayBatch.texts : []).concat([text]);
+  const total = (pendingReplayBatch ? pendingReplayBatch.count : 0) + count;
+  const now = new Date().toLocaleString('zh-CN', { timeZone: 'Asia/Shanghai' });
+  const r = await postReplay(texts.join('\n\n'));
+  if (/"status":"(delivered|queued)"/.test(r)) {
+    pendingReplayBatch = null;
+    console.log(`[watch] 漏话回放 ${total} 条已交出 → ${r}`);
+    // 只有**真捞到东西**才写这行：它正是"④ 最近有没有生效"的唯一凭据（成功且没漏时不该留痕）。
+    writeHealthLog(`[${now}] ✅ 漏话回收：捞回 ${total} 条并回放给 cyx → ${r}\n`);
+    return true;
+  }
+  if (attempt >= REPLAY_MAX_ATTEMPTS) {
+    pendingReplayBatch = null;
+    writeHealthLog(`[${now}] 🔴 漏话回收：${total} 条回放投不出去（${r}）→ 放弃重投`
+      + `（原文在对话日志里，但 cyx 这次看不到 —— 得等他下次开新会话）\n`);
+    notifyDesktop('cyx 的漏话没送到',
+      `${total} 条回放投不出去（${r}）。日志里补上了，但 cyx 这次没看见。`);
+    return false;
+  }
+  pendingReplayBatch = { texts, count: total, attempt: attempt + 1, nextAt: Date.now() + REPLAY_RETRY_MS };
+  console.log(`[watch] 漏话回放没投出去（${r}）→ ${Math.round(REPLAY_RETRY_MS / 1000)}s 后重投（第 ${attempt}/${REPLAY_MAX_ATTEMPTS} 次）`);
+  return false;
+}
+
+// 两个待办的续跑，挂在健康检查那一轮（每 HEALTH_CHECK_MS 一次）。**一轮最多动一件**，
+//   且同一时刻只许一轮在跑（missedRecallBusy）—— 两件都碰 pendingReplayBatch，并发会互相覆盖。
+async function drainMissedRecall() {
+  if (missedRecallBusy) return;
+  const now = Date.now();
+  // 先补投回放（快，≤5s）；它欠着的时候不急着去拉历史 —— 那件最长 ~60s，会把这轮拖长。
+  if (pendingReplayBatch && now >= pendingReplayBatch.nextAt) {
+    missedRecallBusy = true;
+    const p = pendingReplayBatch;
+    pendingReplayBatch = null;   // 先摘下来：重投失败会自己再排上（不摘的话下面那次赋值会把它当"上一条"再并一遍）
+    try {
+      await deliverReplay({ text: p.texts.join('\n\n'), count: p.count, attempt: p.attempt });
+    } catch (e) {
+      console.log(`[watch] (漏话回放重投异常: ${e.message})`);
+    } finally {
+      missedRecallBusy = false;
+    }
+    return;
+  }
+  if (pendingRecall && now >= pendingRecall.nextAt) {
+    missedRecallBusy = true;
+    const p = pendingRecall;
+    pendingRecall = null;
+    // ⚠️ **不 await**：拉历史最长 ~60s（硬超时 5s + 退避），健康检查每分钟一轮、不该被它拖住
+    //   —— 与转绿那一刻的处置一致。跑完（无论成败）再放开闸，期间这轮不再重复触发。
+    recoverMissed({ ms: p.ms, attempt: p.attempt })
+      .catch((e) => console.log(`[watch] (漏话续试异常: ${e.message})`))
+      .finally(() => { missedRecallBusy = false; });
+  }
 }
 
 // pendingLzt 的时刻（epoch ms）。它记的就是分钟精度，与日志同一口径。
@@ -1915,22 +1978,14 @@ const LOGIN_ALERT_COOLDOWN = 30 * 60 * 1000; // 每半小时最多喊一次，�
 let lastLoginAlertAt = 0;
 let lastLoginState = null;   // null = 尚未判过，启动后第一次必定记一行（让人一眼看出登录态）
 
-// 掉线要算"断了多久"（③「不白等」的对话日志注记用）。两个量分开，是因为它们**可以是未知的**：
-//   outageSeen = 本次进程里见过"从绿转出去"或"起来时就已经是坏的" ⇒ 才有资格留痕。
-//     单看 downSince 不够：watch 正常启动、一切从绿开始时 downSince 也是 0，那会往 cyx 上下文里
-//     插一行"cyx 掉线了一段"——他根本没断过。
+// 掉线要算"断了多久"（④ 回放的抬头要写"cyx 断了 X 分钟"）。两个量分开，是因为它们**可以是未知的**：
+//   outageSeen = 本次进程里见过"从绿转出去"或"起来时就已经是坏的" ⇒ 才有资格去捞漏话。
+//     单看 downSince 不够：watch 正常启动、一切从绿开始时 downSince 也是 0，那会把"起点不可知"
+//     误当成"刚断过"。
 //   downSince = 掉线起点。**0 表示起点不可知**（watch 自己也在重启 / 起来时 LLBot 已经坏了），
-//     这时照样留痕、但不报时长（downText(0) 的调用方会收到 null），不编一个假精确的"断了 0 分钟"。
+//     这时照样去捞（水位线自限），但抬头不报时长（downText(0) 的调用方会收到 null）。
 let outageSeen = false;
 let downSince = 0;
-
-// "这次断够不够格提一嘴"的**唯一**阈值（对话日志注记 + ③' 的投递共用；从前还管着那封回执邮件，
-//   它在 09-28 就删了）。
-//   几十秒的抖动不该在 cyx 的上下文里插一行"我刚断了" —— 那会让他开口说废话。
-//   ⚠️ 两份拷贝只改一份 = 没改（本仓为这种漂移栽过一整天：两份 OK_RE 漂了一天，09-20）。
-//   守卫 memory/watch-outage-note.test.js：定义处 `const OUTAGE_NOTABLE_MS` 全文件恰好一次，
-//   且恢复块里不再出现裸字面量（`3 * 60 * 1000` 在别处另有三个用途，不是全局唯一，不能拿它当锚）。
-const OUTAGE_NOTABLE_MS = 3 * 60 * 1000;
 
 // 2026-09-12：启动宽限期。watch.js 一起来就同步做第一次判定（见文件末尾的 `healthCheck();`），
 //   而那一刻 llbot 才刚被 start.bat 拉起，还要 ~50~70 秒才把 :3001 打开（得先等 sign 初始化、
@@ -2062,21 +2117,13 @@ function manualRequeue() {
   return '已开始重启 LLBot，约 1 分钟后出新码 —— 这期间旧码立刻失效，别再扫。出新码后本页会自动换。';
 }
 
-// 给人看的那一句"去哪扫"。**两条 URL 的用处不同，必须分开说**：
-//   · 桌面气泡在 PC 上弹 ⇒ 回环那条最稳；
-//   · 邮件是发到**手机**上的（①「早知道」）⇒ 只有 Tailscale 那条打得开。
-//   而 ① 与 ② 正是同一次掉线一起触发的，所以两条都要给，且说清哪条给谁用。
-//   没绑上 Tailscale 时**如实说"手机打不开"** —— 那种情况下给个手机必然打不开的链接，
-//   比不给更坏（人会在手机上反复试）。
+// 给人看的那一句"去哪扫"。
+//   ⚠️ **2026-10-02 起扫码页只绑回环**（② 已拆）⇒ 只剩"在 PC 上打开"这一条路，不再分支。
+//   原来这里有两个 `return`（有 / 没有 Tailscale 地址各一条，给手机那条用的是 Tailscale URL），
+//   现在合一。谁要把手机那条路加回来，先看 docs/cyx-chat-pitfalls.md 的 `## 2026-10-02 ★ 拆掉 ②`。
 function scanHint(qr) {
   const scanHow = '用手机 QQ 扫（确认框须显示绘梨衣；扫完切回 lzt 2677900455）';
-  if (qr.urlTailscale) {
-    return `手机上打开 ${qr.phoneUrl}（Tailscale 内网，只有这条能在他手机上打开），` +
-      `或在本机打开 ${qr.url}。${scanHow}；扫不动就点页面上的「清死会话 + 重出码」`;
-  }
-  return `在 PC 上打开 ${qr.url} ${scanHow}。` +
-    `⚠️ 这次没绑上 Tailscale 地址，手机上打不开这个页面 —— 只能对着 PC 屏幕扫；` +
-    `扫不动就点页面上的「清死会话 + 重出码」`;
+  return `在 PC 上打开 ${qr.url} ${scanHow}；扫不动就点页面上的「清死会话 + 重出码」`;
 }
 
 // === auth_token 绑定守卫（2026-09-15）===
@@ -2658,41 +2705,21 @@ async function healthCheck() {
     console.log(`[watch] LLBot 登录态 ${from} → ${loginKey}: ${desc}`);
     writeHealthLog(`[${now}] ${mark} LLBot 登录态: ${desc}\n`);
 
-    // ── 掉线留痕（③「不白等」+ ④「不丢话」，2026-09-28）─────────────────────────
+    // ── 漏话回收（④「不丢话」，2026-09-28）─────────────────────────────────────
     // 挂在**状态变化门**里，与气泡同一个理由：转移那一刻才动作，不重复刷。
     // ⚠️ 放在 `lastLoginState = loginKey` **之前** —— 下面判"是不是从绿转出去的"用的就是它，
     //   写在后面会让旧值永远是新的、起点永远记不上（这类"读到自己刚写的值"的错在本仓出现过）。
-    // ⚠️ **这一档不再发邮件**（lzt 2026-09-28 定）：「cyx 回来了」这封信是他最不需要的一封 ——
-    //   cyx 一登回来就会在 QQ 上开口，人从聊天窗口直接知道，邮件纯属第二条重复的路。
-    //   于是"恢复"这件事现在**只**落在对话日志的注记上（连同漏话回补），不再占手机。
     {
       const wasGreen = lastLoginState === 'green';
       const firstLook = lastLoginState === null;
       if (loginKey === 'green') {
         if (outageSeen) {
           const ms = downSince ? Date.now() - downSince : null;
-          // 短于阈值的不提（PENDING/杂音）：几十秒抖动就往 cyx 上下文里插一行、还投一条给他，都是纯噪音。
-          // ⚠️ 起点不可知（watch 自己也在掉线窗口里死过 / 刚开机）时**不再一律照提**（2026-09-28 改）：
-          //   退回 **LLBot 起了多久**当下界 —— "LLBot 已经跑了 25 分钟、却直到现在才登绿" ⇒ 这次掉线
-          //   至少 25 分钟。开机那一档因此天然不响（LLBot 与 watch 一起刚起，下界只有几十秒）。
-          //   为什么非改不可：③' 是**真投一条消息给 cyx**、他会说给 lzt 听，而旧写法在**每次开机**
-          //   都判 notable（firstLook+booting ⇒ downSince=0 ⇒ ms=null ⇒ 照提）⇒ 每次开机都让他
-          //   说一句"我断线了"。日志注记时代这行错判是看不见的，投递时代它不是。
-          //   下界**只用来判够不够格**，不拿去当断线时长写进注记（把下限说成实测 = 假精确）；
-          //   故传给 recoverMissed 的仍是 ms（可能是 null）⇒ 注记照旧诚实地说"报不出多久"。
-          const gateMs = ms !== null ? ms : llbotBootAgeMs();
-          const notable = gateMs >= OUTAGE_NOTABLE_MS;
-          // ③「不白等」+ ④「不丢话」：捞掉线窗口里漏掉的 lzt 消息，注记与回补一并写进对话日志
-          //   —— 注记让他**下次新会话**时知道自己断过（被 resume 的 session 不重读日志，见 ③'）；
-          //   当场开口的那句话由紧接着的 ③' 投递负责。
-          //   （为什么不走 :3003 inject：那落的是 qq:0/s56 系统会话，cyx 根本读不到。详见 appendOutageNote 注释）
-          //   ⚠️ 注记**不再单独写**：它与回补进的是同一份日志，同文件连写两次第 2 次 rename 必 EPERM
-          //     （本仓老坑）⇒ 由 recoverMissed 合并成**一次**原子写。
-          //   ⚠️ 不 await：里面要拉一次服务端历史（硬超时 5s），健康检查每分钟一轮、不该被它拖住；
-          //     整条链路自己吞错（与下面 checkTokenBindingGuard 同一处置）。
-          //   ⚠️ 阈值现在只决定**一件事**：一条没漏时要不要留痕。漏了消息就必须留痕 ——
-          //     那说明 lzt 白等了（判据在 recoverMissed 里：`!notable && !missed.length` 才 return）。
-          recoverMissed({ ms, notable }).catch((e) => console.log(`[watch] (漏话回收异常: ${e.message})`));
+          // 捞掉线窗口里漏掉的 lzt 消息（水位线自限：没漏就什么都不做，短抖动因此天然不响）。
+          //   （为什么不走 :3003 inject：那落的是 qq:0/s56 系统会话，cyx 根本读不到。详见 appendMissedEntries 注释）
+          //   ⚠️ 不 await：里面要拉一次服务端历史（硬超时 5s + 退避重试），健康检查每分钟一轮、
+          //     不该被它拖住；整条链路自己吞错（与下面 checkTokenBindingGuard 同一处置）。
+          recoverMissed({ ms }).catch((e) => console.log(`[watch] (漏话回收异常: ${e.message})`));
           outageSeen = false;
           downSince = 0;
         } else if (firstLook) {
@@ -2701,10 +2728,9 @@ async function healthCheck() {
           //   outageSeen 永远是 false ⇒ 上面那支整个不跑 ⇒ 那段窗口的漏话**永远**捞不回来。
           //   只靠"回执"那套判据是看不见这一档的：它本来就是"看日志里已经出了什么事"，
           //   而 watch 不在场时，日志里发生了什么它一条也不知道。
-          //   所以这里不判起点、直接扫一遍：**没漏就什么都不做**（水位线自限），
-          //   捞到漏话才留痕（注记里时长会诚实地写"起点没看到"）。
-          //   不发邮件 —— 没有"刚恢复"这个事件，"他回来了"这句话在 watch 重启时未必成立。
-          recoverMissed({ ms: null, notable: false }).catch((e) => console.log(`[watch] (漏话回收异常: ${e.message})`));
+          //   所以这里不判起点、直接扫一遍：**没漏就什么都不做**（水位线自限）；
+          //   起点不可知 ⇒ ms:null ⇒ 回放抬头不报时长。
+          recoverMissed({ ms: null }).catch((e) => console.log(`[watch] (漏话回收异常: ${e.message})`));
         }
       } else if (wasGreen || firstLook) {
         outageSeen = true;
@@ -2786,6 +2812,10 @@ async function healthCheck() {
     console.log(`[watch] 健康状态变化: ${detail}`);
     writeHealthLog(line);
   }
+
+  // ④ 那两个待办的续跑（洞 1 拉失败续试 / 洞 2 回放重投）。挂在这里而不是新开定时器：
+  //   本仓已有"setInterval 的 async 回调长于间隔就叠起来跑"的坑，多一个定时器就多一处要防的叠。
+  await drainMissedRecall();
 
   if (healthCheckCount % 10 === 0) {
     const now = new Date().toLocaleString('zh-CN', { timeZone: 'Asia/Shanghai' });

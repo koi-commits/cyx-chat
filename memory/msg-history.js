@@ -15,8 +15,12 @@
 
 const path = require('path');
 
-// 一次最多拉多少条。50 条远超正常掉线窗口的量；真被截断了有 `isTruncated` 兜底说实话。
+// 一页拉多少条。50 条覆盖绝大多数掉线窗口；真更长就**往回翻页**（见 fetchHistoryPaged），
+//   翻到上限还没到底才由 `isTruncated` 兜底说实话。
 const HISTORY_COUNT = 50;
+// 一次登录最多往回翻几页（4 页 = 200 条）。有界是硬要求：这是个登录时跑的旁路，
+//   不许因为"服务端还有更早的"就一直翻下去。200 条已远超正常掉线窗口。
+const HISTORY_MAX_PAGES = 4;
 const DEFAULT_TIMEOUT_MS = 5000;
 
 // ⚠️ ws 用 **LLBot 自带的那一份**（`D:\LLBot\bin\llbot\node_modules\ws`）—— watch 的依赖树里没有 ws，
@@ -82,6 +86,8 @@ function pickMissed(msgs, watermarkMs, cyxUserId) {
 //   ⇒ 水位线到它之间可能还有没取到的。
 //   这不是洁癖：截断时若不说，cyx 会照着框架句对 lzt 讲"一条没少"（演练里他真这么说了），
 //   那是对人的一句**假安慰**。
+//   ⚠️ 调用方（watch.js）必须把它与分页器的 `capped` **取与**：服务端已经翻到底时
+//     （`capped:false`）"更早的"根本不存在，只剩这个判据会说出那句假安慰（2026-10-02）。
 function isTruncated(msgs, watermarkMs, count) {
   const list = msgs || [];
   if (list.length < Number(count || 0)) return false;
@@ -95,15 +101,19 @@ function isTruncated(msgs, watermarkMs, count) {
 //   ① **必须说时间不用回**。不说的话他会去回"你 15:37 问我在不在"这类话 —— 而那是几小时前的事。
 //      括号里的 `不用专门回时间，直接看内容回就行` 就是压这个的（演练里压住了，他没回时间）。
 //   ② **不许顺着"消息丢了/收不到"说**。我们只知道"没接到"，不知道服务端到底留没留 ——
-//      同一份措辞红线在 notify-mail.js 与 watch.js 的注记里各有一条。
+//      同一份措辞红线在 notify-mail.js 里也有一条（`downText` 的措辞）。
 function buildReplayText({ downMs, missed, truncated, downText }) {
   const dur = (typeof downText === 'function' ? downText(downMs) : null) ||
     '掉线了一段（起点没看到，所以报不出多久）';
   const caveat = truncated ? '（更早的可能还有没拉到的）' : '';
+  // ⚠️ 抬头只交代"这几条为什么晚到"和"方括号里是什么"，**不许邀请他交代自己**（2026-10-02）：
+  //   旧写法是「cyx 掉线了一段，刚刚才登回来」—— 那正好是③ 那句套话（"我刚才断了会儿线，才刚回来"）
+  //   的种子。lzt 拆 ③ 要的是**接着内容回**，不是听一句解释，所以这里把话问死。
   const head = [
-    `（系统：cyx ${dur}，刚刚才登回来。下面是这期间 lzt 发的消息，`,
+    `（系统：cyx ${dur}，这些是 lzt 在那期间发的消息，刚补到你这儿。`,
     '  方括号里是**每条发出来的时刻** —— 给你感知那会儿几点用的，',
-    `  不用专门回时间，直接看内容回就行。${caveat}）`,
+    `  不用专门回时间，直接看内容回就行。${caveat}`,
+    '  别解释断线、也别道歉 —— 他要的不是解释，是你的回话。）',
   ].join('\n');
   const body = (missed || []).map((m) => `[${hhmm(m.sec)}] ${m.text}`).join('\n');
   return `${head}\n\n${body}`;
@@ -146,9 +156,30 @@ function normalize(m) {
   return { sec, userId, text };
 }
 
-// 只读取一次服务端历史。**永不抛** —— 一切失败都变成 {ok:false, reason}。
+// 原始列表里最小的 `message_seq`（= 这页最老那条）。拿不到就 null（⇒ 调用方认定"翻不动了"，
+//   宁可停在原地，也不拿一个瞎猜的游标去翻 —— 翻错就是死循环或者重复一整页）。
+function minSeq(list) {
+  let min = null;
+  for (const m of list || []) {
+    const s = Number(m && (m.message_seq != null ? m.message_seq : m.real_seq));
+    if (!Number.isFinite(s) || s <= 0) continue;
+    if (min === null || s < min) min = s;
+  }
+  return min;
+}
+
+// 打一页。**永不抛** —— 一切失败都变成 {ok:false, reason}。
 //   超时是硬上限：watch 的健康检查每分钟一轮，卡住的连接会一轮压一轮地叠起来。
-async function fetchHistory({ userId, count = HISTORY_COUNT, timeoutMs = DEFAULT_TIMEOUT_MS, port }) {
+//
+// `beforeSeq` = 往回翻的游标（`fetchHistoryPaged` 用）。语义依据是 2026-10-02 的只读探针
+//   （`.scratch/probe-history-paging.js`）：`message_seq=N, count=C` ⇒ 返回**序号 ≤ N 的最近 C 条**。
+//   不给 `message_seq` 就是"最新 C 条"。所以往回翻要传「上一页最老那条的 seq − 1」。
+//   ⚠️ 三样都实测过才敢写：给 `message_id` 当游标**不翻**（返回的还是最新一页，不报错 ——
+//     最坏的那种失败：看着像成功）；不给游标当然是原地不动。
+//
+// `oldestSeq` 按**原始**列表算，不是按 normalize 之后的 —— normalize 会丢掉没有正文的消息
+//   （纯小黄脸等），拿"清洗后最老那条"当游标会**指错**、翻出一页重复的。
+async function fetchHistory({ userId, count = HISTORY_COUNT, timeoutMs = DEFAULT_TIMEOUT_MS, port, beforeSeq = null }) {
   let WebSocket;
   try { WebSocket = resolveWs(); } catch (e) { return { ok: false, reason: e.message }; }
 
@@ -170,12 +201,10 @@ async function fetchHistory({ userId, count = HISTORY_COUNT, timeoutMs = DEFAULT
     } catch (e) {
       return finish({ ok: false, reason: e.message });
     }
+    const params = { user_id: Number(userId), count };
+    if (Number(beforeSeq) > 0) params.message_seq = Number(beforeSeq);
     ws.on('open', () => {
-      ws.send(JSON.stringify({
-        action: 'get_friend_msg_history',
-        params: { user_id: Number(userId), count },
-        echo,
-      }));
+      ws.send(JSON.stringify({ action: 'get_friend_msg_history', params, echo }));
     });
     // ⚠️ 只认回显 —— 同一条 WS 上还会有 meta_event / 心跳帧，不筛就会拿错包。
     ws.on('message', (data) => {
@@ -188,14 +217,67 @@ async function fetchHistory({ userId, count = HISTORY_COUNT, timeoutMs = DEFAULT
       }
       const list = (j.data && (j.data.messages || j.data)) || [];
       if (!Array.isArray(list)) return finish({ ok: false, reason: '响应里没有消息数组' });
-      finish({ ok: true, msgs: list.map(normalize).filter(Boolean), got: list.length });
+      finish({
+        ok: true,
+        msgs: list.map(normalize).filter(Boolean),
+        got: list.length,
+        oldestSeq: minSeq(list),
+      });
     });
     ws.on('error', (e) => finish({ ok: false, reason: e.message }));
   });
 }
 
+// 往回翻页，把一页装不下的掉线窗口补全（2026-10-02 新增，第 ③ 件欠账）。
+//
+// 为什么以前写"50 条上限"却要改：那 50 是**一页**的量，不是服务端的量 —— 一条 3 小时的掉线
+//   里 lzt 要是发了 60 条，后 10 条就永远补不回来（cyx 只会看到一句"更早的可能还有没拉到的"）。
+//   探针证明能翻页之后，这就是个**白白留着的洞**，不是边界。
+//
+// 停止条件（两条，取先到者）：
+//   (a) 服务端给不满一页 ⇒ `exhausted`，到底了，**不是**截断；
+//   (b) 翻到 `maxPages` ⇒ `capped`，可能还有更早的 —— 由调用方决定要不要说这句实话。
+//
+// ⚠️ **中途翻页失败不许把第一页一起丢掉**：第一页（最新 50 条）才是掉线窗口的主体，
+//   第 2~4 页是"顺带往回多够一点"。失败就 `degraded` 带上原因返回已有部分，且按 `capped`
+//   处理（不知道够没够到底 ⇒ 保守当没够）；静默吞掉这一条是不行的（本仓"无声失败"的老罪）。
+//
+// `fetchOne` 是给单测留的接缝：默认就是真网络那一层，测试塞假的分页器进来，判据不用碰网络。
+async function fetchHistoryPaged({
+  userId, port, count = HISTORY_COUNT, maxPages = HISTORY_MAX_PAGES,
+  timeoutMs = DEFAULT_TIMEOUT_MS, fetchOne = fetchHistory,
+} = {}) {
+  const all = [];
+  let beforeSeq = null;
+  let pages = 0;
+  for (let i = 0; i < maxPages; i++) {
+    const p = await fetchOne({ userId, port, count, timeoutMs, beforeSeq });
+    if (!p || !p.ok) {
+      // 第一页就失败 = 什么都没有，照旧走"这次补不了"那条路（上层会排续试）。
+      if (i === 0) return { ok: false, reason: (p && p.reason) || '未知失败', msgs: [], pages: 0 };
+      return { ok: true, msgs: all, pages, exhausted: false, capped: true, degraded: p && p.reason };
+    }
+    pages++;
+    all.unshift(...p.msgs); // 更老的一页放到前面 ⇒ 合并后仍是升序
+    if (p.got < count) return { ok: true, msgs: all, pages, exhausted: true, capped: false };
+    const oldest = Number(p.oldestSeq);
+    // 翻到会话第一条了 —— 服务端确实拿不出更早的 ⇒ 真"到底"，不是截断。
+    if (Number.isFinite(oldest) && oldest > 0 && oldest <= 1) {
+      return { ok: true, msgs: all, pages, exhausted: true, capped: false };
+    }
+    // ⚠️ 拿不到序号（null/NaN）**不是**"到底了"：编一个游标去翻只会翻出重复页或死循环，
+    //   所以停手 —— 但要按**不知道**处理（capped:true），别把未知说成"已拉全"。
+    if (!Number.isFinite(oldest) || oldest <= 0) {
+      return { ok: true, msgs: all, pages, exhausted: false, capped: true };
+    }
+    beforeSeq = oldest - 1;
+  }
+  return { ok: true, msgs: all, pages, exhausted: false, capped: true, degraded: null };
+}
+
 module.exports = {
   HISTORY_COUNT,
+  HISTORY_MAX_PAGES,
   DEFAULT_TIMEOUT_MS,
   parseLztWatermarkMs,
   pickMissed,
@@ -205,5 +287,7 @@ module.exports = {
   hhmm,
   segText,
   normalize,
+  minSeq,
   fetchHistory,
+  fetchHistoryPaged,
 };

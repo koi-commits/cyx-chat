@@ -16,7 +16,7 @@ const path = require('path');
 const mail = require('./notify-mail');
 const WATCH = fs.readFileSync(path.join(__dirname, 'watch.js'), 'utf8');
 
-// ── ① downText：回执邮件没了，它还在（对话日志断线注记 + ④ 的合并回放共用）────────
+// ── ① downText：回执邮件没了、③ 的断线注记也拆了，它还在（现在只服务 ④ 的合并回放）──
 test('红线②：起点不可知时**返回 null**，绝不编一个数字', () => {
   assert.equal(mail.downText(null), null,
     '起点不可知 ⇒ 交给调用方自己说"不知道"，绝不编一个数字（假精确比不说更坏）');

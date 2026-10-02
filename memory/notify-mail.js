@@ -18,8 +18,9 @@
 // 这里剩下的是什么：掉线时长的**唯一**文案来源。
 //   两份拷贝只改一份 = 没改 —— 本仓为这种漂移栽过一整天（两份 OK_RE，09-20）。
 //   返回 null 表示「起点不可知」：调用方自己决定怎么说"不知道"，但**绝不编一个数字**。
-//   消费方：watch.js 的断线注记（`appendOutageNote` / `outageNoteReplay`）、④ 的合并回放
-//   （`buildReplayText`，downText 作为依赖注入进去 —— 见 msg-history.js）。
+//   消费方：只剩下 watch.js ④ 的合并回放（`buildReplayText`，downText 作为依赖注入进去 ——
+//   见 msg-history.js）。③ 断线注记的日志行与 ③' 的投递已于 2026-10-02 拆掉（lzt：「把这个
+//   断线回复也删了」）—— 它们曾是这里另外两个消费方。
 //
 // ⚠️ 我们这条通道没了之后，**唯一还会发信的是 LLBot 内置的 `EmailNotification`**
 //   （配置就在它自己的 `data/email_config.json`，判据只看它自己的 `enabled`），它只认顶号一档。

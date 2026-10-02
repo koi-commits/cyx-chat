@@ -71,7 +71,9 @@ function makeHarness({ src = STUCK_SRC, hasSession = true } = {}) {
     //   两档判决（被顶号 / 卡死兜底）共用同一份参数与文案，所以沙箱里只给这一个。
     startScanPage: () => {
       calls.qr++;
-      return { started: true, url: 'http://127.0.0.1:3099', urlTailscale: null, phoneUrl: 'http://127.0.0.1:3099', note: 'ok' };
+      // ⚠️ 2026-10-02：`urlTailscale` / `phoneUrl` / `phoneIsTailscale` 随 ② 一起没了，
+      //   桩里也别再摆着 —— 摆着就等于替一个不存在的接口背书（真返回形状见 qr-serve.js 的 qrResult）。
+      return { started: true, url: 'http://127.0.0.1:3099', urls: ['http://127.0.0.1:3099'], note: 'ok' };
     },
     // ⚠️ 绊线：本函数**必须**走收口函数。谁把它改回裸的 startQrServe(…)，这里立刻有记号
     //   —— 那正是 09-28 手机通道"两处各写一份、只改一份"的形状（本仓反复栽）。
