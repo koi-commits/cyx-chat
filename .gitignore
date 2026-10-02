@@ -10,16 +10,16 @@ Thumbs.db
 proxy/config.json
 proxy/secrets.json
 
-# qqbot-bridge：AppID/AppSecret 是凭据，openid 映射表是运行期状态，都不进 git
-qqbot-bridge/credentials.json
-qqbot-bridge/data/
-
 # 运行时产物（备份/日志/临时照片/python 缓存/备份目录——留在磁盘，不进 git）
 *.bak*
 *.log
 proxy/tmp-photo/
 __pycache__/
 .bat-backup-*/
+
+# .scratch/ —— 运行期杂物（探针输出、会话备份、截图、彩排夹具）。
+# 体积大且里面躺着会话凭据备份，永不入库。
+.scratch/
 
 # opencli Chrome 扩展的 dist/ 是 MV3 service worker 源文件（manifest 引用 dist/background.js），
 # 不是构建产物，必须入库——用否定规则把它从上面的 dist/ 忽略里捞回来

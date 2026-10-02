@@ -103,9 +103,14 @@ set "LLBOT_OLD_NO_PROXY=%NO_PROXY%"
 set "HTTP_PROXY=http://127.0.0.1:7897"
 set "HTTPS_PROXY=http://127.0.0.1:7897"
 :: 09-04 晚：llbot 代理切到 Flybit/Clash Verge :7897（飞鸟 :7892 晚高峰 TLS schannel 握手故障已弃用；7897 实测 sign HTTP 404 通）
-:: 09-04 加固：sign 域名 api-auth.luckylillia.com 仍走 NO_PROXY 直连（当晚实测稳定，顶住飞鸟挂掉的 load-bearing 路径）
-:: sign 直连、其余走环境代理；与 watch.js restartLLBot 的 NO_PROXY/代理配置一致。
-set "NO_PROXY=localhost,127.0.0.1,::1,api-auth.luckylillia.com"
+:: 09-04 曾把 sign 域名 api-auth.luckylillia.com 加进 NO_PROXY 走直连（当晚顶住飞鸟挂掉的 load-bearing 路径）。
+:: 09-19 实测推翻：那条直连路本身坏了（6 次里 3 次超时），真根子在 Clash 分流规则，已改成 Script.js 里
+:: DOMAIN-SUFFIX,luckylillia.com,Final 组（改后 sign 3/3 200 @0.47s）。2026-09-27 把该域名从 NO_PROXY 删掉：
+:: **TUN 开着时它本来就不生效**（09-27 实测 --noproxy 直连仍落到 fake-IP 198.18.0.63，被 Clash 接管，
+:: 与走 :7897 同样 405 / 0.55s ⇒ 路由由 Clash 规则决定）；删它是为了将来若关掉 TUN，不会再被钉回那条
+:: 已证伪的直连路。本地三项 localhost/127.0.0.1/::1 **必须保留**（本地服务不该送进代理）。
+:: ⚠️ 这一行与 watch.js restartLLBot 的 env.NO_PROXY 是同一份配置的**两份拷贝** —— 改一份不改另一份＝没改。
+set "NO_PROXY=localhost,127.0.0.1,::1"
 :: --qq 指定 uin → getSpecifiedUin(argv) 恢复 qq-session-3981196346.json（2026-08-23：
 :: 不带 --qq 会走"全新扫码登录"，自动登录 quick-login 因 session 未加载报"请输入密码"）
 start "cyx-llbot" /min /d "D:\LLBot\bin\llbot" "D:\nodejs\node.exe" "D:\LLBot\bin\llbot\llbot.js" --qq 3981196346
@@ -136,7 +141,11 @@ echo        cyx-cc 已启动
 
 :: 5. 对话监听（自动记忆进化）
 echo [4/6] 启动对话监听 watch.js...
-start "cyx-watch" /min "D:\nodejs\node.exe" "D:\Claude code\cyx-chat\memory\watch.js"
+:: --use-system-ca：本机卡巴斯基对 api 域名做 HTTPS 中间人，其根证书只在 Windows
+::   证书库里、不在 Node 自带的 Mozilla CA 列表里 → 裸跑 node 会 SELF_SIGNED_CERT_IN_CHAIN。
+::   加这个开关让 node 也读系统证书库（curl/浏览器/Claude Code 本来就这样）。
+::   只用命令行参数、不用 NODE_OPTIONS —— 后者会被子进程继承到 claude.exe 上。
+start "cyx-watch" /min "D:\nodejs\node.exe" --use-system-ca "D:\Claude code\cyx-chat\memory\watch.js"
 echo        cyx-watch 已启动
 
 :: 6. 贴纸自动收集器
