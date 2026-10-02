@@ -3,6 +3,7 @@
 
 const fs = require('fs');
 const { TECH_LOG } = require('./constants');
+const { atomicWriteSync } = require('../atomic-write');
 
 function loadTechLog() {
   try {
@@ -133,9 +134,7 @@ function writeOpsToTechLog(blocks, today) {
   const toc = rebuildKeywordTOC(body);
   const header = `# cyx 技术工作档案 (tech-log)\n\n> 宽容的地图，不是真相源。原始对话真相在 cyx-conversation-log.md。\n> 自动生成 | 最后更新: ${now}\n\n`;
   const md = header + (toc ? `## 关键词速查\n${toc}\n` : '') + body + '\n';
-  const tmp = TECH_LOG + '.tmp';
-  fs.writeFileSync(tmp, md, 'utf8');
-  fs.renameSync(tmp, TECH_LOG);
+  atomicWriteSync(TECH_LOG, md);
   console.log(`[distill] tech-log 已更新 → ${TECH_LOG} (${md.length} 字)`);
   return md;
 }

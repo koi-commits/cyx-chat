@@ -2,7 +2,7 @@
 // 依赖：text（isMilestone）、api（callClaudeSmall）、index（nextEntryId/updateInvertedIndexes）、constants。
 
 const { isMilestone } = require('./text');
-const { callClaudeSmall } = require('./api');
+const { callClaudeSmall, CONSOLIDATE_MAX_TOKENS } = require('./api');
 const { nextEntryId, updateInvertedIndexes } = require('./index');
 const {
   ARCHIVE_DAYS, COOLING_DAYS, CONSOLIDATE_INTERVAL, CONSOLIDATE_MIN_FRAGMENTS, todayCN
@@ -77,7 +77,7 @@ ${fragText}
 只输出合并后的叙事（以 - 开头），不要其他内容。`;
 
     try {
-      const result = await callClaudeSmall(prompt, 1000);
+      const result = await callClaudeSmall(prompt, CONSOLIDATE_MAX_TOKENS);
       const narratives = result.split('\n').filter(l => l.trim().startsWith('-')).map(l => l.replace(/^[\s\-]+/, '').trim());
 
       if (narratives.length > 0) {

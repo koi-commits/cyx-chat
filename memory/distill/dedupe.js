@@ -107,7 +107,9 @@ async function semanticDedupBatch(index, newEntries, llmFn = callClaudeSmall) {
 ${rows.map(r => `[新事实 #${r.idx}] ${r.fact}\n候选:\n${r.cands.map(c => `- ${c.id}: ${c.fact}`).join('\n')}`).join('\n\n')}`;
 
   try {
-    const result = await llmFn(prompt, 3000);
+    // 不传预算 → 由 llmFn（默认 callClaudeSmall）用 api.js 的 DEFAULT_MAX_TOKENS（现为 32000，
+    // 2026-09-19 由 8000 抬高）；老早传的 3000 会被思考吃光 ⇒ 别在这里写死预算。
+    const result = await llmFn(prompt);
     const m = result.match(/\[[\s\S]*\]/);
     if (!m) return {};
     let js = m[0].replace(/,(\s*[}\]])/g, '$1');

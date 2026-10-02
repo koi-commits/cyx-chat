@@ -7,6 +7,7 @@
 const fs = require('fs');
 const path = require('path');
 const { paths } = require('../config/identity');
+const { atomicWriteSync } = require('./atomic-write');
 
 // 路径可被环境变量覆盖（彩排/测试用，避免碰真实记忆库），缺省用固定路径
 const MEMORY_DIR = process.env.ROLL_MEMORY_DIR || paths.memoryDir;
@@ -94,9 +95,7 @@ function performRoll(title) {
   try {
     const cdir = path.dirname(CHECKPOINT);
     if (!fs.existsSync(cdir)) fs.mkdirSync(cdir, { recursive: true });
-    const tmp = CHECKPOINT + '.tmp';
-    fs.writeFileSync(tmp, JSON.stringify(checkpoint, null, 2), 'utf8');
-    fs.renameSync(tmp, CHECKPOINT);
+    atomicWriteSync(CHECKPOINT, JSON.stringify(checkpoint, null, 2));
   } catch (e) {
     console.error('[roll] checkpoint 写入失败:', e.message);
   }

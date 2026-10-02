@@ -9,7 +9,9 @@ const {
   BOOTSTRAP, MIGRATE, DRY, FORCE, PREVIEW, TECH_LOG_OVERRIDE, LANG_HABITS_OVERRIDE, todayCN
 } = require('./constants');
 const { callClaude } = require('./api');
+const { atomicWriteSync } = require('../atomic-write');
 const { inferRelatedFiles } = require('./text');
+const { filterHealthCheckExchanges } = require('./health-check');
 const { classifyFacts } = require('./classify');
 const { deduplicateAndMerge } = require('./dedupe');
 const { runMigration } = require('./merge');
@@ -33,6 +35,44 @@ function filterDuplicateLines(existing, block) {
     if (/^[-•]\s/.test(t)) return !seen.has(t);
     return true;
   }).join('\n');
+}
+
+// === 原料写入的失败隔离（2026-09-19，lzt 批）===
+// 只有 index.json 是**提交点**，必须致命；supplements / tech-log / lang-habits 是 append 原料，
+// 它们的写失败**不该拖垮索引提交** —— 那正是 EPERM 事故的形状：一份"改进笔记"写不进去，
+// 把整轮 distill 连索引一起带走，memory-index.json 冻结 8 天。原料 vs 记忆条目，该保的是后者。
+//
+// 三个原料写入**都是幂等的**（写前先读现行文件 + 内容级去重：supplements 按条目行、tech-log 按
+// "日期 · 任务" 节头、lang-habits 按习惯行 + 同日合并），所以这里存的是**重试闭包而不是内容** ——
+// 补写时重新执行、看见的是文件最新态，不会把陈旧快照盖回去。
+const DEFERRED = [];
+function runOrDefer(label, fn) {
+  try {
+    fn();
+    return true;
+  } catch (e) {
+    console.log(`[distill] ⚠️ ${label} 写入失败：${e.message}`);
+    console.log(`[distill] ⚠️ 降级：不中止本轮，索引照写；${label} 挪到索引提交之后再试一次。`);
+    DEFERRED.push({ label, fn });
+    return false;
+  }
+}
+// 返回仍失败的个数。调用方据此决定要不要以非零码退出（让 watch 重放同一段日志补齐）。
+function flushDeferred() {
+  if (DEFERRED.length === 0) return 0;
+  console.log(`[distill] 索引阶段已结束，补写 ${DEFERRED.length} 个延后的原料文件...`);
+  let failed = 0;
+  for (const d of DEFERRED) {
+    try {
+      d.fn();
+      console.log(`[distill] ✓ 补写成功：${d.label}`);
+    } catch (e) {
+      failed++;
+      console.log(`[distill] ✗ 补写仍失败：${d.label} —— ${e.message}`);
+    }
+  }
+  DEFERRED.length = 0;
+  return failed;
 }
 
 // === 活动日志路径解析（v0.2，spec: docs/memory-growth-spec.md）===
@@ -73,7 +113,7 @@ function resolveLogPath() {
   return active || CONV_LOG;
 }
 
-async function main() {
+async function runDistill() {
   // 记忆纠错层 CLI（tier 1+2）：--confirm / --reject / --replace 只走 CLI，绝不进 QQ 管道。
   // watch.js spawn distill 只传 --force，永不传这些标志——审阅命令不可能被对话触发（硬规则）。
   if (process.argv.includes('--confirm') || process.argv.includes('--reject') || process.argv.includes('--replace')) {
@@ -100,9 +140,7 @@ async function main() {
     if (DRY) {
       console.log(md);
     } else {
-      const tmp = MEMORY_NOW + '.tmp';
-      fs.writeFileSync(tmp, md, 'utf8');
-      fs.renameSync(tmp, MEMORY_NOW);
+      atomicWriteSync(MEMORY_NOW, md);
       console.log(`[distill] memory-now.md 已重建 (${(md.length / 1024).toFixed(1)}KB)`);
     }
     return;
@@ -121,8 +159,14 @@ async function main() {
   const logContent = fs.readFileSync(logPath, 'utf8');
   if (FIXTURE) console.log(`[distill] 彩排模式: 使用 fixture ${FIXTURE}`);
 
-  // 取最近 300 行
-  const lines = logContent.split('\n');
+  // Keep raw evidence intact, but do not promote marked health-check exchanges into memory.
+  const filtered = filterHealthCheckExchanges(logContent);
+  if (filtered.excludedExchanges) {
+    console.log(`[distill] 已从提炼输入排除 ${filtered.excludedExchanges} 个体检交换（原文保留）`);
+  }
+
+  // 取最近 300 行；体检标记先按完整交换剔除，原始日志不改写
+  const lines = filtered.extraction.split('\n');
   const recentLines = lines.slice(-300).join('\n');
 
   // 检查是否已提炼过
@@ -202,45 +246,56 @@ ${recentLines}
   } else {
     const now = new Date().toLocaleString('zh-CN', { timeZone: 'Asia/Shanghai' });
 
-    // 改进笔记
+    // 改进笔记 + 新事实 —— **合并成一次原子写**（2026-09-19 EPERM 事故）。
+    // 原先对同一个文件连写两次（先 notes 再 facts，两次各自 tmp→rename）。实测两次生产事故里
+    // **第 1 次必成功、第 2 次必 EPERM**（Windows 把 MoveFileEx 失败映射成 EPERM/EBUSY/EACCES）。
+    // 谁占的句柄未取证（候选见 ../atomic-write.js 头注）。而 rename 抛出会**中止整个 distill**
+    // ⇒ 后面的分类/去重/saga/写索引全不执行 ⇒ 09-12 起「改进笔记」天天写进去、「自动提取」
+    // 天天 0，memory-index.json 冻结 8 天。
+    //
+    // 合并后落盘内容**逐字节不变**（仍是两个 `---` 小节、同一个时间戳），但只剩一次 rename
+    // ⇒ 没有"第 2 次"可撞。同时它是**全有或全无**：再不会出现"笔记进了一半、事实全丢"的分裂。
+    // 仍走 atomicWriteSync（撞锁退避重试），覆盖其他写入点的同类竞态。
+    let suppBase = '';
+    try { suppBase = fs.readFileSync(SUPPLEMENTS, 'utf8'); } catch (e) { /* 文件不存在 */ }
+    let acc = suppBase;
+    let related = [];
+
     if (notes && notes.trim() && notes.trim() !== '无') {
-      let supp = '';
-      try { supp = fs.readFileSync(SUPPLEMENTS, 'utf8'); } catch (e) { /* 文件不存在 */ }
-      const deduped = filterDuplicateLines(supp, notes);
+      const deduped = filterDuplicateLines(suppBase, notes);
       if (!deduped.trim()) {
         console.log('[distill] 改进笔记全部重复，跳过。');
       } else {
-        supp += `\n---\n形象改进笔记 · ${now}\n${deduped}\n`;
-        fs.writeFileSync(SUPPLEMENTS + '.tmp', supp, 'utf8');
-        fs.renameSync(SUPPLEMENTS + '.tmp', SUPPLEMENTS);
-        console.log(`[distill] 改进笔记已写入 → ${SUPPLEMENTS}`);
+        acc += `\n---\n形象改进笔记 · ${now}\n${deduped}\n`;
+        console.log('[distill] 改进笔记待写入。');
       }
     } else {
       console.log('[distill] 无改进笔记。');
     }
 
-    // 新事实
     if (facts && facts.trim() && facts.trim() !== '无新事实') {
-      let supp = '';
-      try { supp = fs.readFileSync(SUPPLEMENTS, 'utf8'); } catch (e) { /* 文件不存在 */ }
-      const deduped = filterDuplicateLines(supp, facts);
+      // 去重基线是"含改进笔记的中间态"，与原实现（写 2 前重新 readFileSync）语义一致
+      const deduped = filterDuplicateLines(acc, facts);
       if (!deduped.trim()) {
         console.log('[distill] 新事实全部重复，跳过。');
       } else {
-        supp += `\n---\n自动提取 · ${now}\n${deduped}\n`;
+        acc += `\n---\n自动提取 · ${now}\n${deduped}\n`;
 
         // 自动挂关联：新事实涉及关键实体时，追加关联标注，让记忆网自动生长
-        const related = inferRelatedFiles(deduped);
+        related = inferRelatedFiles(deduped);
         if (related.length > 0) {
-          supp += `\n> 🔗 相关记忆：${related.join(' · ')}\n`;
+          acc += `\n> 🔗 相关记忆：${related.join(' · ')}\n`;
         }
-
-        fs.writeFileSync(SUPPLEMENTS + '.tmp', supp, 'utf8');
-        fs.renameSync(SUPPLEMENTS + '.tmp', SUPPLEMENTS);
-        console.log(`[distill] 新事实已写入 → ${SUPPLEMENTS}${related.length > 0 ? `（关联: ${related.join(', ')}）` : ''}`);
+        console.log('[distill] 新事实待写入。');
       }
     } else {
       console.log('[distill] 无新事实，跳过。');
+    }
+
+    if (acc === suppBase) {
+      console.log('[distill] supplements 无新增内容，未写入。');
+    } else if (runOrDefer('supplements', () => atomicWriteSync(SUPPLEMENTS, acc))) {
+      console.log(`[distill] supplements 已写入（一次原子写）→ ${SUPPLEMENTS}${related.length > 0 ? `（关联: ${related.join(', ')}）` : ''}`);
     }
   }
 
@@ -281,7 +336,7 @@ ${recentLines}
         console.log(buildOpsSections(opsBlocks, today));
       } else {
         // 真实运行 或 彩排指向沙箱路径 → 写入（原子写 + 重建速查表）
-        writeOpsToTechLog(opsBlocks, today);
+        runOrDefer('tech-log', () => writeOpsToTechLog(opsBlocks, today));
       }
     } else {
       console.log('[distill] 操作事实解析失败，跳过 tech-log 写入');
@@ -302,7 +357,7 @@ ${recentLines}
       console.log('[distill] [预览] 语言习惯将追加（不写入）:');
       console.log(langHabits);
     } else {
-      appendLangHabits(langHabits);
+      runOrDefer('语言习惯库', () => appendLangHabits(langHabits));
     }
   } else {
     console.log('[distill] 无新语言习惯，语言习惯库不变');
@@ -381,4 +436,30 @@ ${recentLines}
   console.log(`[distill] 完成。runCount=${index.runCount}, 总条目=${Object.keys(index.entries).length}`);
 }
 
-module.exports = { main };
+// 薄壳：runDistill 的每个出口（含中途那几处 `return`）都要补写延后的原料文件。
+// flushDeferred 放在 finally ⇒ 正常返回、提前 return、抛错三条路径都会走到。
+// runner 可注入：CLI 走默认值，测试用它把真实的 runDistill 换成受控的桩，
+// 从而**原样**测到这个薄壳的语义（真正跑 runDistill 需要能沙箱化 memoryDir，而 identity.json 不可覆盖）。
+async function main(runner = runDistill) {
+  let runErr = null;
+  try {
+    await runner();
+  } catch (e) {
+    runErr = e;
+    throw e;
+  } finally {
+    const failed = flushDeferred();
+    // 只有 runDistill 本身没抛错时才用这个错覆盖退出码：真错误优先，别被补写失败盖掉。
+    // 非零退出是有意为之 —— watch 只在 code===0 时归零 unDistilled，于是下一轮会**重放同一段日志**，
+    // 而原料写入都是内容级去重的幂等 append ⇒ 重放正好把丢掉的那份补回来（这正是设计里的重放路径）。
+    // 索引**已经提交**，重放只是再走一遍去重，不会写重。
+    if (failed > 0 && !runErr) {
+      throw new Error(
+        `有 ${failed} 个原料文件延后补写仍失败（index.json 已提交，记忆条目不受影响）。` +
+        `以非零码退出，交给 watch 重放同一段日志补齐。`
+      );
+    }
+  }
+}
+
+module.exports = { main, runOrDefer, flushDeferred };

@@ -10,15 +10,16 @@ const stickerUtil = require('../proxy/sticker-util');
 const { qq, ports } = require('../config/identity');
 
 // === 配置 ===
-const ONEBOT_WS = `ws://127.0.0.1:${ports.llbot}`;
-const STICKER_DIR = path.join(__dirname, '..', 'stickers', 'from-lzt');
+// 测试必须把四个可写/可连接边界全部显式覆盖到临时资源；生产默认值保持不变。
+const ONEBOT_WS = process.env.STICKER_COLLECTOR_WS || `ws://127.0.0.1:${ports.llbot}`;
+const STICKER_DIR = process.env.STICKER_COLLECTOR_DIR || path.join(__dirname, '..', 'stickers', 'from-lzt');
 // issue 07：库文件统一走共享 LIBRARY_PATH（旧代码写成 memory/sticker-library.json，
 // 与 filter 读的 stickers/sticker-library.json 不是同一文件，收集了却从不入库）。
-const LIBRARY_FILE = stickerUtil.LIBRARY_PATH;
+const LIBRARY_FILE = process.env.STICKER_COLLECTOR_LIBRARY || stickerUtil.LIBRARY_PATH;
 const LZT_QQ = qq.lzt;
 
 // === 单实例锁 ===
-const PID_FILE = path.join(__dirname, 'sticker-collector.pid');
+const PID_FILE = process.env.STICKER_COLLECTOR_PID_FILE || path.join(__dirname, 'sticker-collector.pid');
 function acquireLock() {
   try {
     if (fs.existsSync(PID_FILE)) {

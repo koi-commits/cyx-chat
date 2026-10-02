@@ -33,7 +33,7 @@ ${factsText}
 
   for (let attempt = 1; attempt <= 2; attempt++) {
     try {
-      const result = await callClaudeSmall(prompt, 2000);
+      const result = await callClaudeSmall(prompt);
       const jsonMatch = result.match(/\[[\s\S]*\]/);
       if (jsonMatch) {
         let jsonStr = jsonMatch[0];

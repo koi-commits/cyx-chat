@@ -4,6 +4,7 @@
 const fs = require('fs');
 const { getHotEntries } = require('./index');
 const { isNearDuplicate, isPureAddressAssertion } = require('./text');
+const { atomicWriteSync } = require('../atomic-write');
 const {
   INDEX_MD, MEMORY_NOW, PERSONA, ARCHIVE_DAYS, COOLING_DAYS,
   MEMORY_NOW_HOT_DAYS, MEMORY_NOW_HOT_CAP, MEMORY_NOW_THREAD_KEYWORDS, todayCN
@@ -127,9 +128,7 @@ function isEntryCooling(entry) {
 
 function writeMarkdown(index) {
   const md = generateMarkdown(index);
-  const tmp = INDEX_MD + '.tmp';
-  fs.writeFileSync(tmp, md, 'utf8');
-  fs.renameSync(tmp, INDEX_MD);
+  atomicWriteSync(INDEX_MD, md);
   console.log(`[distill] memory-index.md 已生成 (${md.length} 字)`);
 }
 
@@ -278,6 +277,9 @@ ${relation}${sagaNote}
   md += `| lzt 深度画像 | \`我们的记忆/lzt-persona.md\` |\n`;
   md += `| 技术工作操作档案 | \`技术档案/tech-log.md\` |\n`;
   md += `| 能力产出（我给 lzt 做过啥：笔记/文档/视频） | \`技术档案/能力产出.md\` |\n`;
+  // ⚠️ 这一栏的来源要写清：里面有 **Claude Code 答的**条目，不是 cyx 说过的话。
+  // 钩子 `~/.claude/hooks/coding-journal.js` 自动追加；口径与「编程之路」文件头备注一致。
+  md += `| lzt 学编程问过的问题（⚠️ 含 Claude Code 答的，不全是我说的） | \`技术档案/编程之路.md\` |\n`;
   md += `| cyx 时空规则（日期/作息动态判定） | \`我们的记忆/cyx-environment.md\` |\n`;
 
   // 弹性预算软诊断：>100KB 只提示，绝不自动删除——"绝不截断"针对数据层（真相不删），
@@ -291,9 +293,7 @@ ${relation}${sagaNote}
 
 function writeMemoryNow(index) {
   const md = generateMemoryNow(index);
-  const tmp = MEMORY_NOW + '.tmp';
-  fs.writeFileSync(tmp, md, 'utf8');
-  fs.renameSync(tmp, MEMORY_NOW);
+  atomicWriteSync(MEMORY_NOW, md);
   console.log(`[distill] memory-now.md 已生成 (${(md.length / 1024).toFixed(1)}KB)`);
 }
 

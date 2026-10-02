@@ -10,6 +10,7 @@
 
 const fs = require('fs');
 const { MEMORY_REVIEW, PREVIEW, FIXTURE, todayCN } = require('./constants');
+const { atomicWriteSync } = require('../atomic-write');
 const {
   loadIndex, saveIndex, updateInvertedIndexes, removeFromInvertedIndexes
 } = require('./index');
@@ -98,18 +99,14 @@ function writeReviewIfNeeded(index, events = {}, reviewPath = MEMORY_REVIEW) {
                     (events.superseded && events.superseded.length);
   if (!candidates.length && !hasEvents) return;
   const md = generateReview(index, events);
-  const tmp = reviewPath + '.tmp';
-  fs.writeFileSync(tmp, md, 'utf8');
-  fs.renameSync(tmp, reviewPath);
+  atomicWriteSync(reviewPath, md);
   console.log(`[distill] memory-review.md ${candidates.length ? '已更新' : '已生成'}（待确认候选 ${candidates.length} 条）`);
 }
 
 // CLI 命令后：无论是否还有候选都重建审阅页（让已确认/已拒绝的项从列表消失，干净可查）
 function writeReviewAlways(index, reviewPath = MEMORY_REVIEW) {
   const md = generateReview(index, {});
-  const tmp = reviewPath + '.tmp';
-  fs.writeFileSync(tmp, md, 'utf8');
-  fs.renameSync(tmp, reviewPath);
+  atomicWriteSync(reviewPath, md);
 }
 
 // 纯内存审阅动作（不落盘）。返回 { ok, msg, noop }——noop=true 表示"无需处理"（已是目标态）。

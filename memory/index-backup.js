@@ -15,6 +15,7 @@
 // filePath / keep 均参数化，测试用临时目录，不碰真实记忆文件。
 
 const fs = require('fs');
+const { atomicWriteSync, renameWithRetrySync } = require('./atomic-write');
 
 const BACKUP_KEEP = 5; // 保留最近 N 份
 
@@ -46,9 +47,7 @@ function atomicWriteWithBackup(filePath, data, keep = BACKUP_KEEP) {
   if (!rollingBackup(filePath, keep)) {
     console.warn('[index-backup] 滚动备份失败，本次写入无 .bak 兜底:', filePath);
   }
-  const tmp = `${filePath}.tmp`;
-  fs.writeFileSync(tmp, data, 'utf8');
-  fs.renameSync(tmp, filePath);
+  atomicWriteSync(filePath, data);
 }
 
 // 只读：从最新到最旧扫 .bak-1..bak-keep，返回第一个存在且可读的备份原文；全部没有/读不到 → null。
@@ -67,8 +66,7 @@ function restoreLatest(filePath, keep = BACKUP_KEEP) {
   const content = readLatestBackup(filePath, keep);
   if (content === null) return false;
   try {
-    fs.writeFileSync(`${filePath}.tmp`, content, 'utf8');
-    fs.renameSync(`${filePath}.tmp`, filePath);
+    atomicWriteSync(filePath, content);
     return true;
   } catch {
     return false;

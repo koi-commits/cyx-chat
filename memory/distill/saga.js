@@ -100,7 +100,7 @@ ${eventList}
 只输出概括文字。`;
 
   try {
-    const text = await callClaudeSmall(prompt, 1500);
+    const text = await callClaudeSmall(prompt);
     const out = (text || '').trim();
     if (!out) {
       console.log('[distill] saga 输出为空，保留旧文');

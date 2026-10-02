@@ -2,6 +2,7 @@
 // 依赖：constants（PERSONA/LZT_PERSONA/PERSONA_PROPOSALS/阈值/todayCN/PREVIEW/DRY）。
 
 const fs = require('fs');
+const { atomicWriteSync } = require('../atomic-write');
 const {
   PERSONA, LZT_PERSONA, PERSONA_PROPOSALS,
   HEALTH_CHECK_INTERVAL_DAYS, HEALTH_WINDOW_DAYS, HEALTH_MIN_FREQ,
@@ -196,9 +197,7 @@ function personaHealthCheckIfDue(index, force) {
     console.log(`[distill] 章节体检: ${proposals.length} 项提案（${DRY ? '--dry' : '彩排'} 仅预览，不写入）`);
     return md;
   }
-  const tmp = PERSONA_PROPOSALS + '.tmp';
-  fs.writeFileSync(tmp, md, 'utf8');
-  fs.renameSync(tmp, PERSONA_PROPOSALS);
+  atomicWriteSync(PERSONA_PROPOSALS, md);
   console.log(`[distill] 章节体检完成: ${proposals.length} 项提案 → persona-update-proposals.md`);
   return md;
 }

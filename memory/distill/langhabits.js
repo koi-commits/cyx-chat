@@ -4,6 +4,7 @@
 const fs = require('fs');
 const { callClaudeSmall } = require('./api');
 const { LANG_HABITS, todayCN } = require('./constants');
+const { atomicWriteSync } = require('../atomic-write');
 
 // 读取现有语言习惯库，返回"已有习惯"摘要供去重（防止重复记录）
 function loadLangHabitsSummary() {
@@ -42,8 +43,9 @@ ${recentLines}
 
 如果没有任何新习惯，只回复一个字："无"。只输出上面的内容，不要其他文字。`;
 
-  // max_tokens 必须 ≥ thinking + text（deepseek 强制思考，800 会被思考吃光返回空）
-  const res = await callClaudeSmall(prompt, 2000);
+  // max_tokens 必须 ≥ thinking + text（deepseek 强制思考）。历史上从 800 抬到过 2000，
+  // 但 2000 仍在思考峰值（约 4500 token）之下 ⇒ 2026-09-19 起统一走 api.js 的默认预算 8000。
+  const res = await callClaudeSmall(prompt);
   return res.trim();
 }
 
@@ -80,9 +82,7 @@ function appendLangHabits(newHabits) {
     out = existing.replace(/\s*$/, '') + `\n\n## 自动观察 · ${today}\n${body}\n`;
   }
 
-  const tmp = LANG_HABITS + '.tmp';
-  fs.writeFileSync(tmp, out, 'utf8');
-  fs.renameSync(tmp, LANG_HABITS);
+  atomicWriteSync(LANG_HABITS, out);
   console.log(`[distill] 语言习惯库已追加 ${freshLines.length} 条 → ${LANG_HABITS}${m ? '（同日合并）' : ''}`);
   return true;
 }

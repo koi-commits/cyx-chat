@@ -4,6 +4,7 @@
 const fs = require('fs');
 const { INDEX_JSON, ARCHIVE_JSON, PREVIEW, todayCN } = require('./constants');
 const { atomicWriteWithBackup, readLatestBackup } = require('../index-backup');
+const { atomicWriteSync } = require('../atomic-write');
 
 // 记忆纠错层（tier 1+2）：单条目读时兜底——存量条目向后兼容（默认空 sources/revisions，confidence 记 null）
 function normalizeEntry(entry) {
@@ -46,9 +47,7 @@ function loadIndex(indexPath = INDEX_JSON) {
         if (PREVIEW) {
           console.log('[distill] [预览] memory-index.json 损坏，仅内存读取最新备份，不写回。');
         } else {
-          const tmp = indexPath + '.tmp';
-          fs.writeFileSync(tmp, JSON.stringify(idx, null, 2), 'utf8');
-          fs.renameSync(tmp, indexPath);
+          atomicWriteSync(indexPath, JSON.stringify(idx, null, 2));
           console.log('[distill] memory-index.json 损坏，已从最新备份恢复。');
         }
         return idx;
@@ -71,9 +70,7 @@ function loadArchive(archivePath = ARCHIVE_JSON) {
 
 function saveArchive(archive, archivePath = ARCHIVE_JSON) {
   archive.updated = new Date().toISOString();
-  const tmp = archivePath + '.tmp';
-  fs.writeFileSync(tmp, JSON.stringify(archive, null, 2), 'utf8');
-  fs.renameSync(tmp, archivePath);
+  atomicWriteSync(archivePath, JSON.stringify(archive, null, 2));
 }
 
 // 记忆纠错层（tier 1+2）：只把"冷状态"迁走——superseded/merged/archived + 已合并碎片。

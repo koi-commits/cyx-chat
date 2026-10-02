@@ -8,6 +8,7 @@
 const fs = require('fs');
 const path = require('path');
 const { paths } = require('../config/identity');
+const { atomicWriteSync } = require('./atomic-write');
 
 // 路径可被环境变量覆盖（彩排/测试用），缺省用固定路径——与 roll-log.js / watch.js 保持一致
 const MEMORY_DIR = process.env.ROLL_MEMORY_DIR || paths.memoryDir;
@@ -97,9 +98,7 @@ ${sample}
 
   if (!fs.existsSync(CARD_DIR)) fs.mkdirSync(CARD_DIR, { recursive: true });
   const cardPath = path.join(CARD_DIR, `${safeTitle}.md`);
-  const tmp = cardPath + '.tmp';
-  fs.writeFileSync(tmp, cardMd, 'utf8');
-  fs.renameSync(tmp, cardPath);
+  atomicWriteSync(cardPath, cardMd);
 
   appendIndexLink(safeTitle, range);
   return cardPath;
@@ -118,9 +117,7 @@ function appendIndexLink(title, range) {
   } else {
     updated = md.replace(/\n?$/, '\n') + `\n${marker}\n${line}\n`;
   }
-  const tmp = INDEX_MD + '.tmp';
-  fs.writeFileSync(tmp, updated, 'utf8');
-  fs.renameSync(tmp, INDEX_MD);
+  atomicWriteSync(INDEX_MD, updated);
 }
 
 // CLI 入口: node chapter-card.js --archive <path> [--title <名>]

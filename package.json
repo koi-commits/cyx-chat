@@ -34,5 +34,9 @@
     "portable": {
       "artifactName": "cyx.exe"
     }
+  },
+  "dependencies": {
+    "pngjs": "^7.0.0",
+    "qrcode": "^1.5.4"
   }
 }

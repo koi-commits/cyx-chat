@@ -17,11 +17,31 @@ function writePid() {
   }
 }
 
-// 移除 distill.pid（distill.js exit 时调用）。失败静默——崩溃/强杀残留的陈旧 PID 文件由 isDistillRunning 查 PID 已死兜底。
+// 移除 distill.pid —— **只删自己写着的那份**（2026-09-19 修）。
+//
+// 为什么必须比对内容：文件名是固定的，两个 distill 并排跑时**后来的会覆盖先来的 PID**。
+// 此时先来的那个退出、若还无条件 unlink，删掉的是**后来者的** PID 文件 ⇒ watch 判活拿到 false
+// ⇒ 复位 distilling ⇒ 再拉一个 distill —— 两个并排变三个。
+// 这正是当晚 22:57 那对并发（43680 / 29572）的机制候选之一，另两个见 watch.js 的
+// isDistillRunning（子进程句柄）与 checkDistillOnStartup（启动宽限）。当晚没有带时间戳的
+// PID 文件证据，**无法事后断定是哪一条先响**，所以三条一起堵。
+//
+// ⚠️ releasePid 被 `process.on('exit', releasePid)` 直接引用，因此**不能给它加带默认值的参数**：
+// exit 事件会把退出码当第一个实参传进来，而默认值只在实参为 undefined 时生效 —— 届时 pidFile
+// 会变成数字，比对永远不等，PID 文件反而永远删不掉（清理倒退）。要注入路径请用 releasePidFor。
 function releasePid() {
+  return releasePidFor(DISTILL_PID_FILE, process.pid);
+}
+
+// 可测的实现：只有当文件内容仍是 `pid` 时才删。返回是否真的删了。
+function releasePidFor(pidFile, pid) {
   try {
-    if (fs.existsSync(DISTILL_PID_FILE)) fs.unlinkSync(DISTILL_PID_FILE);
-  } catch (e) { /* ignore */ }
+    if (!fs.existsSync(pidFile)) return false;
+    const cur = parseInt(fs.readFileSync(pidFile, 'utf8').trim(), 10);
+    if (cur !== pid) return false;   // 已被后来者接管：不是我的，别删
+    fs.unlinkSync(pidFile);
+    return true;
+  } catch (e) { return false; }
 }
 
 // 读 PID 文件 → 数字 pid；文件不存在或内容非法 → null。
@@ -47,4 +67,4 @@ function isDistillRunning(aliveCheck, pidFile = DISTILL_PID_FILE) {
   }
 }
 
-module.exports = { DISTILL_PID_FILE, writePid, releasePid, isDistillRunning };
+module.exports = { DISTILL_PID_FILE, writePid, releasePid, releasePidFor, isDistillRunning };
