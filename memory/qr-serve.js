@@ -35,12 +35,30 @@
 //      这次拆除里处理掉了（脚本已删；规则见该文档那一节——**它撤不撤都不影响暴露面**，
 //      因为这里已经不再监听那个地址了）。
 //
-// 谁拉起它：watch.js 的**两档判决**各自调用 startScanPage()（内部就是 startQrServe），并把 URL
-//   放进喊人的文案 —— ①「会话已被顶号作废」（deadSessionProven）；②「卡死兜底」
-//   （sessionStuckProven，2026-09-27 接上）。
-//   **不常驻**：只在真的需要人扫码时才开，免得平时挂着一个指向陈旧码的页面
-//   （LLBot 登着的时候 login-qrcode.png 是上一轮的残骸）；登录成功那一刻 healthCheck 绿档
-//   会 stopQrServe() 把它收起来。
+// 谁拉起它（2026-10-02 起**常驻**）：由 watch.js 托管，watch 一启动就 startScanPage() 把它摆上，
+//   一直挂到 watch 退出（退出路径显式 stopQrServe()）。那两档判决（①「会话已被顶号作废」；
+//   ②「卡死兜底」，2026-09-27 接上）**照旧**调 startScanPage()，但只是幂等的"确保在跑"+ 取 URL
+//   放进喊人的文案。
+//
+//   **为什么从惰性改常驻**：惰性那版假设"需要人扫码的只有那两档"，2026-10-02 被推翻 ——
+//   当天 LLBot 陷在**死会话恢复循环**里（`attempting restore` → `Saved session expired:
+//   retCode=-10003`），它**根本不进扫码路、一张码都不产生**，而 watch 判的是"有歧义"档
+//   （不是那两档冻结）⇒ 页面没起、**页面上唯一能救它的那个按钮也按不到**。也就是说：
+//   最需要这个页面的时刻，恰恰是它按旧规则不会出现的时刻。
+//
+//   ⚠️ 常驻换来的两件新麻烦，都已处理，别拆：
+//     ① **页面会在"一切正常"时开着**，而日志里那张码是上一轮登录的残骸。若照旧按码龄判，
+//        页面会对着一个好端端的系统喊"已经 N 分钟没换过码、八成卡住了"——**假警报，且把人
+//        往那个不可逆的按钮上推**。⇒ 登录态优先：绿档结论一律 `idle`（见 verdictOf），
+//        页面顶部改挂绿色横幅并把码**藏起来**（摆着一张扫了没用的残骸只会招人真去扫）。
+//     ② **按钮从此一直挂在页面上**（从前它只出现在"反正已经坏了"的时刻），而它背后是
+//        不可逆地替掉免扫码凭据。⇒ 加**登录态闸门**：只有 red/yellow（登不上）才可点，
+//        green / booting / 读不到 一律灰掉**并把原因写在按钮旁**（见 pressVerdict）。
+//        这也是控制口令**不再随登录成功轮换**之后的兜底（常驻 ⇒ 口令一个 watch 生命周期内不变，
+//        一个久开着的旧标签页一直持有它）；口令 + 二次确认框 + 3 分钟冷却三层照旧在。
+//
+//   ⚠️ **停 watch = 本页一起没**（页面托在 watch 进程里，这是 2026-10-02 三个选项里选 A 的代价）。
+//      那种场景继续用 `.scratch/qr-now.js` 手动起一个 —— 但那个页面的按钮是灰的（没人能重启 LLBot）。
 //
 // ── 按钮语义：清死会话 + 重出码（2026-09-28 订正）──────────────────────────────
 //   上一版这个按钮做的是"重启 LLBot 换一张新码"，**在它唯一被需要的那一档里是白按的**。
@@ -106,10 +124,22 @@ const REFRESH_S = 200;
 //   人自己看得见"这张码 300 秒前生成"），误报则有人拿着码白扫。
 const STALE_EXTRA_S = 160;
 
+// 登录态那份结论多久刷新一次（秒）—— **就是 watch 的健康检查周期**，由 watch 在 startQrServe 时注入。
+//   只用来跟人说实话两处：横幅上的"每 N 秒自动刷一次"、以及按钮灰掉时那句"最多等 N 秒"。
+//   ⚠️ 别在这里写死 60：watch 那个周期一改而这里不改，页面就会拿一个错的刷新间隔去解释
+//   "这份结论还算不算数" —— 而人正是照它决定按不按那个**不可逆**的钮。（本仓对"同一个常量的
+//   第二份拷贝"栽过：OK_RE 漂移栽了一整天。）不注入（手动起的页面）时用同一个默认值。
+let loginCheckS = 60;
+
 // 码龄 → 结论。**只有这一个函数下结论**，页面只负责把结论翻译成人话 ——
 //   免得"旧了/卡住了"这类的线在服务端和页面里各画一条，改一条忘一条。
 //   fresh（正常）/ overdue（比平时旧，还能扫）/ stale（八成卡住，该按按钮了）/ unknown（没码可判）
-function verdictOf(age) {
+//
+//   ⚠️ **`idle`（2026-10-02 常驻后新增）**：LLBot **登着**的时候，日志里那张码是上一轮的残留。
+//   只按码龄判的话，它会显示"N 分钟没换过码、八成卡住了"——**假警报**，而代价不是白等：
+//   它会把人往那个**不可逆**的按钮上推。登录态优先于码龄，绿档一律 idle。
+function verdictOf(age, loggedIn = false) {
+  if (loggedIn) return 'idle';
   if (age == null || age < 0) return 'unknown';
   if (age > REFRESH_S + STALE_EXTRA_S) return 'stale';
   if (age > REFRESH_S) return 'overdue';
@@ -205,10 +235,19 @@ let servers = [];
 //   都能悄悄 `fetch('http://100.x.x.x:3099/requeue',{method:'POST',mode:'no-cors'})`。带上口令之后，
 //   那个站读不到本页内容（同源策略）⇒ 拿不到口令 ⇒ 发不动。顺带强制了一次真实点击。
 //   ⚠️ 这道口令**同时**是"清死会话"那个不可逆动作的人工闸门（见文件头「按钮语义」）。
-//   每轮 startQrServe 新发一枚、stopQrServe 作废 —— 收回扫码页之后旧标签页自然失效。
+//   每轮 startQrServe 新发一枚、stopQrServe 作废。
+//   ⚠️ **2026-10-02 常驻之后**：口令跟着 watch 的寿命走，不再"登录成功即轮换" ⇒ 一个久开着的
+//      旧标签页在 watch 活着的整段时间里都持有口令。**这不再是靠口令兜住的**，靠的是下面那条
+//      按钮闸门（只在登不上时能按）—— 两者缺一不可，别把任何一条当成"另一条还在所以能省"。
 let ctrlToken = null;
 let requeueFn = null;              // watch 注入的"重启 LLBot 换码"回调；没有它按钮就是灰的
 let dataDir = DEFAULT_DATA_DIR;    // 「清死会话」去哪个目录改名（与 watch 拉起 LLBot 用的那个一致）
+// watch 注入的"当前登录态"读取器 —— **判据 owner 是 llbot-login-state.js**，这里只读 watch 递进来的缓存
+//   （同 manualRequeue 读 lastProxyState 的理由：同一判据两份拷贝只改一份＝没改，09-20 的 OK_RE 栽过一整天）。
+//   没注入（手动起的 qr-now.js）时恒为 null ⇒ 按钮灰，与"没人能重启 LLBot"那条是同一种如实。
+let loginStateFn = null;
+// 端口绑不上时的留痕回调（watch 注进来写 health.log）。不注入就只落 console（= 手动起页面那两条路）。
+let bindErrorFn = null;
 // 「清死会话」的执行者。**默认是上面那个拒绝执行的闸门，不是真货** —— 只有 startQrServe
 //   显式收到 `dataDir` 时才会被换成 `quarantineSession`。
 //   ⚠️ 这是**结构性保险，不是小心**：生产上该清的那份文件是
@@ -227,12 +266,54 @@ let lastRequeueAt = 0;
 const REQUEUE_COOLDOWN_MS = 3 * 60 * 1000;
 let ctrlPort = PORT;
 
-// 按钮能不能按 —— **两件事都得齐**：它能重启（watch 注入的回调），也能清死会话（拿到了 dataDir）。
+// 当前登录态：watch 经 `getLoginState` 注入，返回 `{ state, text, at }`；没注入或还没判出来时是 null。
+function currentLogin() {
+  if (typeof loginStateFn !== 'function') return null;
+  try { return loginStateFn() || null; } catch { return null; }   // 注入方抛错不许把 /state 一起带走
+}
+
+// 登录态 → 该拿它怎么办。**全模块只在这里认 state 的字面值**（green / red / yellow / booting）：
+//   加减一档只改这一处。此前这段词表在四处各判一遍（loginIsBad / requeueWhy / /state 的 verdict
+//   参数 / 页面那张 LOGIN_STYLE 表），漏改一处就是"横幅说登着、按钮却亮着"。
+//   red（端口不通 / 重试循环 / 登错号）与 yellow（:3001 在听但没有 cyx 会话文件 = 未知）都算"登不上"，
+//   两个方向都不许松：
+//     松成"不是绿就放行" ⇒ watch 刚起那 1 分钟（登录态还没判出来）按钮就能按，而那一刻按下去清的
+//       可能是**一份完好的会话**；
+//     松成"只有 red" ⇒ 被顶号后 OneBot 适配器还占着 :3001 的那一档（yellow）反而按不动，
+//       而那一档恰恰是要清死会话的档。
+//   绿 = 有 cyx 会话文件（唯一有证据的一档）⇒ 不许动；认不出的 state 归 other ⇒ 同样不许动。
+function loginKind(s) {
+  if (!s) return 'unknown';                                  // 没注入 / 还没判出来（watch 刚起那一分钟）
+  if (s.state === 'green') return 'green';
+  if (s.state === 'red' || s.state === 'yellow') return 'bad';
+  if (s.state === 'booting') return 'booting';
+  return 'other';                                            // 将来加了新档，默认也是"不许动手"
+}
+
+// 按钮能不能按 + 不能按时**为什么** —— 同一个函数给出这两样，因为它们本来就是同一棵判断树。
+//   ⚠️ 2026-10-02 /simplify：此前是 canPress() 判树、requeueWhy() 把同一棵树重写一遍。这正是本仓
+//      "两份拷贝只改一份＝没改"的老坑（OK_RE 漂移栽了一整天）：以后给"能按"加一条，requeueWhy
+//      会**静默给出错的"为什么"**，而它是页面上唯一的解释 —— 人正是照它决定按不按。
+//   三件事得齐：能重启（watch 注入的回调）、能清死会话（拿到了 dataDir）、**此刻确实登不上**。
 //   只齐一半就是给一个"点了报错"的钮，而本页的原则正是"不给点了没反应的钮"（见 startQrServe 注释）。
-//   生产上这两样由 startScanPage 一起给；测试里刻意只给一半，正是为了走那条 500 分支。
-//   ⚠️ **只能有一处定义**：页面那份（/state）与 qrResult 那份各写一遍就会漂 —— 第一版就是这么写的，
-//   改了 qrResult 忘了 /state，结果"按钮该灰"那条断言当场变红（本仓被两份 OK_RE 漂移害过一整天）。
-function canPress() { return !!requeueFn && quarantineFn !== noDataDir; }
+//   生产上这三样由 startScanPage 一起给；测试里刻意只给一半，正是为了走那条 500 分支。
+//   `ls` 可以由调用方传进来：一次请求里只读一遍注入的登录态（读取器要穿过 try/catch，页面 2 秒一拉）。
+function pressVerdict(ls = currentLogin()) {
+  if (!requeueFn) return { ok: false, why: '本页不是 watch 托起来的，重启不了 LLBot；请在 PC 上重启 watch' };
+  if (quarantineFn === noDataDir) return { ok: false, why: '没被告知数据目录，清不了死会话；请在 PC 上重启 watch' };
+  switch (loginKind(ls)) {
+    case 'bad':
+      return { ok: true, why: null };
+    case 'green':
+      return { ok: false, why: 'LLBot 当前登着（cyx 会话文件在）—— 不需要扫码；清死会话会毁掉这份免扫码凭据，所以按不动' };
+    case 'booting':
+      return { ok: false, why: 'LLBot 正在启动（宽限期内），等这一轮判完再说' };
+    case 'unknown':
+      return { ok: false, why: `登录态还没判出来（watch 刚起或刚重启，最多等 ${loginCheckS} 秒）` };
+    default:
+      return { ok: false, why: '登录态不明（' + ls.state + '）—— 不明就不许清会话' };
+  }
+}
 
 // 当前这套（活着的）server 对应的对外形状。**每次现算**，这样地址中途掉了也不会把
 //   一个已经不听的 URL 交给人。
@@ -250,8 +331,8 @@ function qrResult(started) {
     note: started
       ? (QRCode ? 'ok' : '缺 qrcode 依赖，只能给原图')
       : (listening ? '已在运行' : '正在监听中'),
-    // 按钮能不能按 —— 判据见 canPress（只有那一处定义，别在这里再写一遍）
-    canRequeue: canPress(),
+    // 按钮能不能按 —— 判据见 pressVerdict（只有那一处定义，别在这里再写一遍）
+    canRequeue: pressVerdict().ok,
   };
 }
 
@@ -280,37 +361,49 @@ function pageHtml() {
   img{width:min(560px,88vw);height:auto;display:block;image-rendering:pixelated}
   #st{margin-top:12px;font-size:14px;text-align:center;max-width:92vw}
   .ok{color:#5d5} .warn{color:#fc6} .bad{color:#f66}
+  #login{margin:4px 0 8px;font-size:14px;text-align:center;max-width:92vw;display:none}
   #rq{margin-top:14px;padding:13px 26px;font-size:16px;border:0;border-radius:8px;
       background:#2a6;color:#fff;font-family:inherit}
   #rq:disabled{background:#3a3a3a;color:#888}
-  #rqmsg{margin-top:8px;font-size:13px;color:#9be;max-width:92vw;text-align:center;min-height:1.2em}
+  #why{margin-top:8px;font-size:13px;color:#fc6;max-width:92vw;text-align:center;min-height:1.2em}
+  #rqmsg{margin-top:4px;font-size:13px;color:#9be;max-width:92vw;text-align:center;min-height:1.2em}
   #help{margin-top:18px;font-size:12px;color:#8a8a8a;max-width:92vw;line-height:1.7}
-  a{color:#9be;word-break:break-all}
+  a,code{color:#9be;word-break:break-all}
 </style></head><body>
 <h1>cyx (${uin}) 扫码登录</h1>
-<div class="sub">手机 QQ 扫（确认框须显示<b>绘梨衣</b>；扫完切回 lzt 2677900455）</div>
+<div id="login"></div>
+<div class="sub" id="sub">手机 QQ 扫（确认框须显示<b>绘梨衣</b>；扫完切回 lzt 2677900455）</div>
 <div id="wrap"><img id="qr" alt="等待二维码..."></div>
 <div id="st">连接中…</div>
 <button id="rq">清死会话 + 重出码</button>
+<div id="why"></div>
 <div id="rqmsg"></div>
 <div id="help">
-  <b>什么时候按它：</b>本页是被「会话被顶号 / 卡死兜底」托起来的时候（也就是 cyx 掉线那两档）——
-  按一次，把那份**已经死掉的登录会话**清掉（改名成 .dead-今天，不可逆），再重启 LLBot 出张新码，
-  约 1 分钟。<b>这一档里光重启是没用的</b>：死会话在，LLBot 会把登录循环整个耗在"恢复它"上，
-  你扫进去的授权没人收 —— 2026-09-28 实测就是这么卡了一上午。<br>
+  <b>本页是常驻的</b>（2026-10-02 起）：watch 活着的时候它一直在这儿，需要扫码时直接打开就行，
+  不用再等它被某个判决托起来。<br>
+  <b>什么时候按「清死会话 + 重出码」：</b>cyx 掉线、LLBot 登不上（顶部会明说）时按一次 ——
+  把那份<b>已经死掉的登录会话</b>清掉（改名成 .dead-今天，不可逆），再重启 LLBot 出张新码，约 1 分钟。
+  <b>这一档里光重启是没用的</b>：死会话在，LLBot 会把登录循环整个耗在"恢复它"上，你扫进去的授权没人收
+  —— 2026-09-28 实测就是这么卡了一上午。<br>
+  ⚠️ <b>LLBot 好端端登着的时候这个钮是灰的</b>（清了只会毁掉免扫码凭据），下面会写明为什么。<br>
   ⚠️ <b>按下去旧码立刻作废</b>：正在扫 / 刚扫完还没弹结果的时候别按。按了就等新码出来再扫（页面会自己换）。<br>
   ⚠️ 清掉之后 quick-login 就没了源，<b>只能靠扫码回来</b> —— 所以这个按钮是留给人按的，watch 自己永远不按。<br>
-  <b>扫码前先分清是谁在出码：</b><br>
-  · <b>本页是 watch 停摆时托起的</b>（会话被顶号 / 卡死兜底）⇒ <b>别停 watch</b>，停了本页一起没；
-  它停摆期间不重启 llbot、不会把你正在扫的码换掉。<br>
-  · <b>watch 没停摆、页面是手动起的</b>（.scratch/qr-now.js）⇒ 先停 watch 再扫，
-  否则它每 15 分钟重启 llbot 会换掉你的码。
+  ⚠️ <b>watch 停着的时候本页也没有</b>（页面托在 watch 进程里）：那种情况用 <code>.scratch/qr-now.js</code>
+  手动起一个，但那个页面的按钮是灰的（没人能重启 LLBot）。<br>
+  ⚠️ 扫码期间 watch 若重启了 LLBot，你手上那张码会作废 —— 页面几秒内自动换上新码，重扫一次即可。
 </div>
 <script>
-const REFRESH_S=${REFRESH_S}, STALE_EXTRA_S=${STALE_EXTRA_S};
+const REFRESH_S=${REFRESH_S}, STALE_EXTRA_S=${STALE_EXTRA_S}, LOGIN_CHECK_S=${loginCheckS};
 const CTRL=${JSON.stringify(ctrlToken)};
+// 登录态横幅：state → [配色, 前缀]。前四个 state 由 watch 递进来（判据 owner 是 llbot-login-state.js），
+//   null（还没判出来）单独处理 —— 不摆一个说不出话的横幅。
+const LOGIN_STYLE={green:['ok','✅ 不需要扫码：'],red:['bad','⚠ 现在登不上：'],
+                   yellow:['warn','⚠ 登录态不明：'],booting:['warn','⏳ LLBot 正在启动：']};
 let last='';
 function verdictText(s){
+  // idle = 登录态是绿的：日志里那张码是上一轮的残留，按码龄判会得到"N 分钟没换过码、八成卡住了"的
+  //   **假警报**，而它指向的是那个不可逆的按钮。所以绿档一律 idle —— 由顶部横幅说，这里不再重复。
+  if(s.verdict==='idle') return {t:'',c:''};
   if(s.verdict==='unknown') return {t:'还没拿到码（'+ (s.msg||'日志里没有二维码行') +'）',c:'bad'};
   const age='这张码 '+s.age+' 秒前生成';
   if(s.verdict==='fresh')   return {t:age+' · 平时两三分钟换一张',c:'ok'};
@@ -320,14 +413,37 @@ function verdictText(s){
 }
 async function tick(){
   const st=document.getElementById('st'), btn=document.getElementById('rq');
+  const lg=document.getElementById('login'), why=document.getElementById('why');
   try{
     const s=await (await fetch('/state?t='+Date.now())).json();
     const v=verdictText(s);
-    st.textContent=v.t+(s.hiRes?'':' · ⚠ 未重渲染，给的是 LLBot 原图（147px，可能扫不动）')+(s.urlHint||'');
+    // ① 顶部横幅：登录态（那份结论由 watch 每 LOGIN_CHECK_S 秒刷一次 —— 这个间隔**服务端给的**，
+    //   不在这里写死：写死就是同一个常量的第二份拷贝，watch 改了周期页面还会接着报旧数字）
+    if(s.login && LOGIN_STYLE[s.login.state]){
+      const m=LOGIN_STYLE[s.login.state];
+      lg.style.display='block'; lg.className=m[0];
+      lg.textContent=m[1]+(s.login.text||s.login.state)
+        +'　（登录态 '+(s.login.ageS==null?'刚刚':s.login.ageS+' 秒前')+'判的，每 '+LOGIN_CHECK_S+' 秒自动刷一次）';
+    }else{
+      // 认不出来的 state（或压根没登录态）：**说服务端给出的那一句**，不在这里另写一份 ——
+      //   同一句"还没判出来"两处各存一份，改一处漏一处；而且手动起的页面（没人能重启 LLBot）
+      //   在这一档的实话是"本页不是 watch 托起来的"，硬写"watch 刚起"就是给对方一个错的归因。
+      lg.style.display='block'; lg.className='warn';
+      lg.textContent='⏳ '+(s.requeueWhy||'登录态还没判出来');
+    }
+    // ② 码：登录着就藏起来 —— 现在这张是上一轮的残留，扫了没用，摆着只会招人真去扫
+    const idle=(s.verdict==='idle');
+    document.getElementById('wrap').style.display=idle?'none':'block';
+    document.getElementById('sub').style.display=idle?'none':'block';
+    // ③ 码龄（idle 时留空，别在绿档底下再喊一次"八成卡住了"）
+    st.textContent=v.t?(v.t+(s.hiRes?'':' · ⚠ 未重渲染，给的是 LLBot 原图（147px，可能扫不动）')+(s.urlHint||'')):'';
     st.className=v.c;
-    if(s.mtime!==last){ last=s.mtime; document.getElementById('qr').src='/qr.png?t='+Date.now(); }
+    // 绿档（idle）**不取图**：那张码反正被藏起来了，取回来 = 白扫一遍日志 + 白重编码一次 900×900。
+    //   idle→非 idle 时 last 还停在旧值 ⇒ 那一次照样会取，正是想要的那张新码。
+    if(!idle&&s.mtime!==last){ last=s.mtime; document.getElementById('qr').src='/qr.png?t='+Date.now(); }
+    // ④ 按钮：灰的时候把"为什么"写在旁边 —— 不给"点了没反应"的钮
     btn.disabled=!s.canRequeue;
-    if(!s.canRequeue) btn.textContent='清死会话 + 重出码（本页不归 watch 管，用不了）';
+    why.textContent=s.canRequeue?'':(s.requeueWhy||'（原因未知）');
   }catch(e){ st.textContent='⚠ 服务断开（'+e.message+'）'; st.className='bad'; }
 }
 document.getElementById('rq').onclick=async()=>{
@@ -339,7 +455,8 @@ document.getElementById('rq').onclick=async()=>{
     +'· 当前这张码立刻作废 —— 正在扫的话先停下\\n\\n'
     +'只在「被顶号 / 扫码也登不上」时按。确定？');
   if(!sure) return;
-  btn.disabled=true; m.className=''; m.textContent='正在清死会话并重启 LLBot…（约 1 分钟出新码，旧码立刻失效）';
+  btn.disabled=true; document.getElementById('why').textContent='';
+  m.className=''; m.textContent='正在清死会话并重启 LLBot…（约 1 分钟出新码，旧码立刻失效）';
   try{
     const r=await (await fetch('/requeue?t='+encodeURIComponent(CTRL),{method:'POST'})).json();
     m.textContent=r.msg; m.className=r.ok?'ok':'bad';
@@ -375,6 +492,32 @@ function makeHandler() {
       return res.end(buf);
     }
     if (u === '/state') {
+      // 注入的登录态**一次请求只读一遍**（读取器要过一层 try/catch，而页面 2 秒拉一次）；
+      //   "能不能按"也只算一遍 —— 两个出口读同一份快照，不会各判一次、判出两个答案。
+      const ls = currentLogin();
+      const kind = loginKind(ls);
+      const { ok: canRequeue, why: requeueWhy } = pressVerdict(ls);
+      // 顶部横幅要的：state 给配色、text 给人话（都来自 llbot-login-state.js 的 describeLoginState）
+      const login = {
+        state: ls ? ls.state : null,
+        text: (ls && ls.text) || null,
+        ageS: ls && ls.at ? Math.round((Date.now() - ls.at) / 1000) : null,
+      };
+
+      // 绿档（LLBot 登着）**不扫日志、也不 stat 原图** —— 常驻之后"页面开着 + 系统好着"是常态，
+      //   而这一档下码是被藏起来的（verdict=idle），扫出来的字段当场全丢。实测一轮扫描 = 431 次
+      //   stat + 读 1.5MB ≈ 15ms；页面 2 秒一拉 ⇒ 白烧 450ms CPU + 45MB 磁盘读每分钟。
+      //   结论仍然由 verdictOf 下（绿档一律 idle），这里只是不去拿它用不上的原料。
+      if (kind === 'green') {
+        return json({
+          ok: false, msg: null, mtime: 0, age: -1,
+          verdict: verdictOf(0, true),
+          refreshS: REFRESH_S, loginCheckS,
+          canRequeue, requeueWhy,
+          login, hiRes: !!QRCode, urlHint: '',
+        });
+      }
+
       const q = latestQrContent();
       let srcMtime = 0;
       try { srcMtime = fs.statSync(SRC_PNG).mtimeMs; } catch { /* 没有就算了 */ }
@@ -386,9 +529,13 @@ function makeHandler() {
         msg: q.content ? null : q.reason,
         mtime,
         age,
-        verdict: verdictOf(age),      // 'fresh' | 'overdue' | 'stale' | 'unknown' —— 结论只在这边下
-        refreshS: REFRESH_S,
-        canRequeue: canPress(),
+        // 'fresh' | 'overdue' | 'stale' | 'unknown' | 'idle' —— 结论只在这边下（verdictOf）。
+        //   ⚠️ 走到这儿必不是绿档：绿档在上面那条就提前返回了（见它那里的理由）。
+        verdict: verdictOf(age),
+        refreshS: REFRESH_S, loginCheckS,
+        // 「能不能按」与"灰掉的原因"都出自 pressVerdict 的那一次调用（一份快照、一个答案）
+        canRequeue, requeueWhy,
+        login,
         hiRes: !!QRCode,
         // 只给长度，不给 token 本身（见文件头 ②）
         urlHint: q.content ? ` · token ${q.content.length} 字符` : '',
@@ -401,7 +548,9 @@ function makeHandler() {
         return json({ ok: false, msg: '口令不对 —— 刷新一下本页再点（页面是旧的，或者这不是本页发出来的请求）' }, 403);
       }
       if (!requeueFn) {
-        return json({ ok: false, msg: '本页不是 watch 托起来的，重启不了 LLBot；请在 PC 上重启 watch' }, 409);
+        // 这句话只有一处来源（pressVerdict 的第一条）—— 与页面上那个灰按钮旁边写的**同一句**。
+        //   走到这儿必是 `!requeueFn`，所以取到的就是它。
+        return json({ ok: false, msg: pressVerdict().why }, 409);
       }
       const left = REQUEUE_COOLDOWN_MS - (Date.now() - lastRequeueAt);
       if (left > 0) return json({ ok: false, msg: `刚动过，等 ${Math.ceil(left / 1000)} 秒再来（上一次已经把码换掉了）` }, 429);
@@ -450,8 +599,22 @@ function makeHandler() {
  * `uin` / `dataDir`：「清死会话」那两个参数。watch 拉起时传 `qq.cyx` 与它拉起 LLBot 用的同一个
  *   数据目录（默认值就是 cyx 与 LLBot 的默认目录）。`onQuarantine` 是执行者，**只给测试注入**
  *   —— 生产路径上它必须是真货，没有"跳过改名"的开关（能给测试关掉就等于能被人关掉）。
+ *
+ * `getLoginState`（2026-10-02 常驻起）：读 watch 缓存的**当前登录态** `{state,text,at}`，没判出来时 null。
+ *   **本模块不自己判登录态** —— 判据 owner 是 llbot-login-state.js（同 watch 的 manualRequeue 读
+ *   lastProxyState 的理由：同一判据两份拷贝必漂移，09-20 的 OK_RE 已经栽过）。它在这里就两个用途：
+ *   绿档 ⇒ 结论改 `idle`（否则按码龄判会对着一份登着的好系统喊"八成卡住了"）；红/黄 ⇒ 按钮才可点。
+ *   **不注入**（手动起页面、或测试没给）⇒ 读不到 ⇒ 一律按"不许按"处理，页面写明为什么。
+ *
+ * `onBindError`：端口绑不上时的留痕回调（watch 注进来写 health.log）。只给一行 console 是不够的 ——
+ *   ":3099 起不来"意味着**扫码页等于没有**，这种事必须在健康日志里看得见。
+ *
+ * `loginCheckS`：watch 的健康检查周期（秒），由 watch 注入。页面拿它跟人解释"这份登录态结论有多旧、
+ *   多久刷新一次"—— 别在这里写死 60（那会是同一个常量的第二份拷贝，watch 改了周期页面就会报旧数字，
+ *   而人正是照它决定按不按那个**不可逆**的钮）。不注入时用同一个默认值。
  */
-function startQrServe({ port = PORT, onRequeue = null, hosts = null, uin: uinOpt = null, dataDir: dirOpt = null, onQuarantine = null } = {}) {
+function startQrServe({ port = PORT, onRequeue = null, hosts = null, uin: uinOpt = null, dataDir: dirOpt = null,
+                        onQuarantine = null, getLoginState = null, onBindError = null, loginCheckS: checkSOpt = null } = {}) {
   // 判「已在跑」用 **`servers.length`**，不是 `server.listening`。
   //   listen() 是**异步**的：同步紧接着的第二次调用看到的 `listening` 仍是 false，
   //   于是再建一个 server 去抢同一个端口 → EADDRINUSE → `on('error')` 把引用置空
@@ -467,6 +630,9 @@ function startQrServe({ port = PORT, onRequeue = null, hosts = null, uin: uinOpt
     : (dirOpt ? quarantineSession : noDataDir);
   if (uinOpt) uin = String(uinOpt);
   if (dirOpt) dataDir = dirOpt;
+  loginStateFn = typeof getLoginState === 'function' ? getLoginState : null;
+  bindErrorFn = typeof onBindError === 'function' ? onBindError : null;
+  if (checkSOpt) loginCheckS = Number(checkSOpt);
   lastRequeueAt = 0;
 
   // 绑定地址：**只绑回环**（2026-10-02 拆掉 ②）。`hosts` 只有测试会传；
@@ -478,8 +644,12 @@ function startQrServe({ port = PORT, onRequeue = null, hosts = null, uin: uinOpt
   for (const h of bindHosts) {
     const srv = http.createServer(handler);
     srv.on('error', (e) => {
-      console.log(`[qr] ⚠️ 监听 ${h}:${port} 起不来：${e.message}` +
-        (h === HOST ? '（连本机回环都起不来，扫码页等于没有）' : '（这张地址没绑上，其余仍可用）'));
+      const note = `监听 ${h}:${port} 起不来：${e.message}` +
+        (h === HOST ? '（连本机回环都起不来，扫码页等于没有）' : '（这张地址没绑上，其余仍可用）');
+      console.log(`[qr] ⚠️ ${note}`);
+      // 留痕给 watch 写 health.log。**回调自己出错不能带走监听逻辑**（错误处理路径里再抛一层
+      //   会让下面的 filter/置空全都不执行，本仓在"错误分支里再出事"上栽过）。
+      if (bindErrorFn) { try { bindErrorFn(note); } catch { /* ignore */ } }
       // **只清自己那一份**（同 distill 的 releasePidFor 教训）：多地址里某一张绑不上
       //   （EADDRNOTAVAIL 最常见）不该把好的那张也一起丢掉。
       //   生产上只绑回环 ⇒ 这条分支只有测试注入多地址时才会走到。
@@ -509,6 +679,11 @@ function stopQrServe() {
   quarantineFn = noDataDir;
   uin = '3981196346';
   dataDir = DEFAULT_DATA_DIR;
+  // 读登录态与留痕这两个注入同理复位：**尤其 loginStateFn** —— 它读的是 watch 的模块级缓存，
+  //   测试里注入的替身若留在模块上，下一次真跑就会拿一份陈旧的登录态去判按钮能不能按。
+  loginStateFn = null;
+  bindErrorFn = null;
+  loginCheckS = 60;          // 同上：注入进来的周期也别留在模块上（默认值 = watch 的那个周期）
   lastRequeueAt = 0;
 }
 

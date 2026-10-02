@@ -22,8 +22,11 @@ const { PS_KILL_LLBOT, findLLBotPids, isLLBotProcessGone } = require('./llbot-pr
 //   注释自己就是命中项。加 `(` 之类的限定也只是把陷阱挪个位置（试过，照样被示范串命中）。
 //   → 判据必须落在**去掉注释后的代码**上，这就是守卫测试要先 stripComments 的唯一原因。
 const { scanDeadSession, classifyDeadSession, scanSignNetworkError, scanQrWait, DEFAULT_DATA_DIR: LLBOT_DATA_DIR } = require('./dead-session-detect');
-// 扫码页（2026-09-20 转正，原 .scratch/qr-server.js）——只在判定「会话已被顶号作废」时拉起，
-//   把可扫的码递到人手里；**不常驻**（理由见 qr-serve.js 文件头）。
+// 扫码页（2026-09-20 转正，原 .scratch/qr-server.js）—— **2026-10-02 起常驻**：watch 一启动就
+//   走收口函数 startScanPage() 把它摆上，一直挂到 watch 退出（退出路径显式收摊）。那两档判决
+//   （被顶号 / 卡死兜底）照旧调它，但只是幂等地"确保在跑"+ 取 URL 放进喊人的文案。
+//   为什么从"只在判决时拉起"改成常驻：见 qr-serve.js 文件头（一句话——最需要它的那一刻，
+//   恰恰是旧规则下它不会出现的时刻）。
 const { startQrServe, stopQrServe } = require('./qr-serve');
 // 「只在状态变化时写一行」的去重器（2026-09-20）—— 两处自愈日志共用同一份，见 log-once.js 文件头。
 const { makeLogOnce } = require('./log-once');
@@ -678,6 +681,9 @@ function checkShutdownFlag() {
   console.log('[watch] 收到优雅关机信号（shutdown.flag），flush pendingLzt 后退出');
   try { fs.unlinkSync(SHUTDOWN_FLAG); } catch (e) { /* ignore */ }
   flushPendingLzt(true);
+  // 扫码页是**托在 watch 进程里**的（2026-10-02 常驻）：显式收摊，别指望进程退出时顺带带走。
+  //   只影响这一步的整洁（process.exit 之后监听本来也会没）；留着是因为"谁在用 :3099"要有明确交代。
+  try { stopQrServe(); } catch (e) { /* ignore */ }
   releaseLock();
   process.exit(0);
 }
@@ -1977,6 +1983,11 @@ function checkSessionStuck(loginKey) {
 const LOGIN_ALERT_COOLDOWN = 30 * 60 * 1000; // 每半小时最多喊一次，别刷屏
 let lastLoginAlertAt = 0;
 let lastLoginState = null;   // null = 尚未判过，启动后第一次必定记一行（让人一眼看出登录态）
+// 上面那个是**字符串**（loginKey，只够判"变没变"）。扫码页要的更多：它得挂一条人话横幅、
+//   还要知道这份判定有多旧 ⇒ 另存一份带 text/at 的快照。**判据仍只有一份**（llbot-login-state.js，
+//   这里只是把它这一轮的结论连同 describeLoginState 的措辞抄下来），与 lastProxyState 的形状一致。
+//   ⚠️ 名字别跟 lastLoginState 混：那个是对比用的字符串，这个是给页面读的对象。
+let lastLoginInfo = null;    // { state, text, at } | null（还没判过）
 
 // 掉线要算"断了多久"（④ 回放的抬头要写"cyx 断了 X 分钟"）。两个量分开，是因为它们**可以是未知的**：
 //   outageSeen = 本次进程里见过"从绿转出去"或"起来时就已经是坏的" ⇒ 才有资格去捞漏话。
@@ -2062,12 +2073,11 @@ function alertNeedScan(why) {
     return false;
   }
   lastLoginAlertAt = Date.now();
-  // ⚠️ 扫码页**在这一刻**才拉起来 —— 地址就是它给的。它必须排在喊人之前：
-  //   扫码页是**手机**上打开的，而手机上只有 Tailscale 那条打得开（scanHint 两条都给、
-  //   并说清哪条给谁用；没绑上 Tailscale 时它如实说"手机上打不开"，不给人一个必然点不开的链接）。
-  //   ⚠️ 2026-10-02 起没有邮件了 ⇒ 这句话只落在 watch 的控制台里（start.bat 那个窗口）：
-  //   地址本身是固定的（:3099 + Tailscale IP），但**不会有人主动把它递到手机上** ——
-  //   人不在电脑前时得自己记得开那个地址（这是他取消邮件时认下的代价）。
+  // 扫码页**从 2026-10-02 起是常驻的**（watch 启动就摆上，见文件末尾），这里这行只剩两个作用：
+  //   确保它真在跑（幂等）、以及**拿到 URL 拼进喊人的文案里**。它必须排在喊人之前。
+  //   ⚠️ 2026-10-02 拆掉 ② 之后，页面**只能在 PC 上打开**（对着屏幕扫）—— 2026-10-02 也没有邮件了
+  //   ⇒ 这句话只落在 watch 的控制台里（start.bat 那个窗口）：**不会有人主动把地址递到任何地方**，
+  //   人不在电脑前时得自己记得开它（这是他取消邮件、又拆掉手机通道时认下的代价）。
   const msg = `${why} → ${scanHint(startScanPage())}`;
   // console 打的就是**发出去的那一句** —— 日志即收据。上面那条注释说的"看不出来"就是靠这一行根治的。
   console.log(`[watch] 🔴 ${msg}`);
@@ -2086,7 +2096,25 @@ function startScanPage() {
   // `dataDir` 必须**显式**给（用的是本文件已经在用的那个常量，与 hasRestorableSession 同一个来源）：
   //   qr-serve 的「清死会话」只在收到它时才接上真货，否则那一步会拒绝执行并回一句"没被告知数据目录"
   //   —— 那道闸门是防"忘了注入替身的测试去改线上会话"的，别把它当成可以省掉的参数。
-  return startQrServe({ onRequeue: manualRequeue, uin: qq.cyx, dataDir: LLBOT_DATA_DIR });
+  // `getLoginState`（2026-10-02 常驻起）给页面两件事：绿档时把结论改成 idle 并把残留的码藏起来、
+  //   红/黄时**才**让那个不可逆的按钮可以按。读的是上面 healthCheck 每轮写的快照 —— **不在这里
+  //   重判一次登录态**（判据 owner 是 llbot-login-state.js；两份拷贝只改一份 = 没改，本仓栽过）。
+  // `onBindError`：:3099 绑不上时在 health.log 里留一行。绑不上 = 扫码页等于没有，而从前它只落在
+  //   watch 那个控制台窗口里（没人盯着窗口时，这件事就这么静悄悄地没了）。
+  return startQrServe({
+    onRequeue: manualRequeue,
+    uin: qq.cyx,
+    dataDir: LLBOT_DATA_DIR,
+    getLoginState: () => lastLoginInfo,
+    // 页面拿这个数跟人解释"这份登录态结论有多旧、多久刷新一次" —— **别在 qr-serve 里写死 60**：
+    //   那是同一个常量的第二份拷贝，这里的周期一改、页面还会接着报旧数字，而人正是照它决定
+    //   按不按那个不可逆的钮。（本仓对两份拷贝的代价栽过：OK_RE 漂移栽了一整天。）
+    loginCheckS: Math.round(HEALTH_CHECK_MS / 1000),
+    onBindError: (note) => {
+      const now = new Date().toLocaleString('zh-CN', { timeZone: 'Asia/Shanghai' });
+      writeHealthLog(`[${now}] ⚠️ 扫码页 ${note} —— 需要扫码时没有页面可用\n`);
+    },
+  });
 }
 
 // 人在扫码页上点了「清死会话 + 重出码」：这是对**冻结**的主动覆盖。
@@ -2409,6 +2437,23 @@ async function restartLLBot(reason = 'sign') {
               : 'sign 过期';
   console.log(`[watch] 🔧 === 开始重启 LLBot (${why}) ===`);
 
+  // ⚠️ 2026-10-02：重启的**同一刻**就把递给扫码页的那份登录态缓存置成"正在重启"。
+  //   为什么非置不可：那份缓存由 healthCheck **每 60 秒**才写一次 ⇒ 不置的话，从"杀掉旧实例"
+  //   到"下一轮判定"之间最长 60 秒里，页面还挂着**上一次**的结论。而人正站在页面前按按钮的那一刻，
+  //   恰恰是这 60 秒最危险：cyx 可能已经扫码回来了，页面却还在喊"现在登不上"、并把那个
+  //   **不可逆**的钮亮着 —— 再按一下就清掉刚拿到手的好会话（2026-10-02 22:11 实测现场：
+  //   22:11:29 按下 → 22:11:36 出新码 → 22:11:42 登录成功，而缓存要到 22:12:22 那轮才翻绿，
+  //   中间 40 秒是"红灯 + 按钮亮"的假现场）。
+  //   'booting' 在 canPress/loginIsBad 里**不算**"登不上" ⇒ 按钮立刻变灰；码照旧显示（新码马上来）。
+  //   真在重启没成、还想再按：等下一轮判定（≤60 秒）重新点亮即可 —— 灰是"此刻别按"的安全默认。
+  //   位置有讲究：排在两道闸门**之后**（冷却 / sign 代理）—— 那两档是"这次重启没发生"，
+  //   页面上的结论（比如"登不上，可以按"）必须原样留着，不能被我这里改掉。
+  lastLoginInfo = {
+    state: 'booting',
+    text: 'LLBot 正在重启，新码马上来 —— 这一轮判定出来之前按钮先灰着',
+    at: Date.now(),
+  };
+
   // 按进程身份杀全部 LLBot（不只按 :3001 端口——退登态 :3001 未监听，killByPort 是空操作）
   killLLBotAll();
 
@@ -2500,6 +2545,16 @@ async function healthCheck() {
   const booting = login.state === 'red' && !login.portUp && (restarting || llbotBootAgeMs() < LLBOT_STARTUP_GRACE_MS);
   const loginKey = booting ? 'booting' : login.state;
   const onebotPort = login.portUp;   // 端口单留一份给下面的自动登录门——那是"进程起没起"，与"登录没登录"是两件事
+  // 给常驻扫码页读的那份快照（2026-10-02）。**在这里写**，因为 `loginKey` 是这一轮判定的最终结论
+  //   （含启动宽限那一层降级）—— 页面要是自己再看 login.state，绿档横幅与 watch 的日志就会各说各话。
+  //   text 用 describeLoginState 的措辞（那一个函数同时供 status.js 与控制台用，别再造第三份说法）。
+  //   ⚠️ booting 那档**不借 describeLoginState 的措辞**：它这一档下面压着的 login.state 是 red，
+  //   照抄会得到"正在启动：:3001 端口不通"——把宽限期内的正常现象说成了故障的原因。
+  lastLoginInfo = {
+    state: loginKey,
+    text: booting ? '刚启动，宽限期内（:3001 还没开是正常的，最多等 2 分钟）' : describeLoginState(login),
+    at: Date.now(),
+  };
   const webui = await checkPort(findWebuiPort());
   // 「llbot 进程还在不在」（2026-09-19）—— 只在端口已经全不通时才去查进程表：每轮都查等于每分钟
   //   起一个 PowerShell，而 llbot 健康时完全没必要。短路由外层条件负责，纯判据在 llbot-process.js。
@@ -2594,9 +2649,12 @@ async function healthCheck() {
       sessionStuckProven = false;
       sessionStuckProvenAt = 0;
     }
-    // 扫码页只在"真的需要人扫"那一小段时间里开着（qr-serve.js 文件头写明**不常驻**）：
-    //   登录成功即收摊。不收的话它会一直挂着一张早就过期的码，人回头再点开只会白扫一次。
-    stopQrServe();
+    // ⚠️ 扫码页**不在这里收摊了**（2026-10-02 起常驻，见 qr-serve.js 文件头）。
+    //   从前这里是唯一的生产 stopQrServe()：登录成功即收，免得挂着一张过期的码。
+    //   现在页面自己会翻成"✅ 不需要扫码"并把那张残留的码藏起来 —— 两条理由：
+    //   ① 那正是最该开着它的时刻（2026-10-02 的实事：LLBot 陷在死会话恢复循环里、**不产生任何码**，
+    //      watch 判的是"有歧义"档 ⇒ 按旧规则页面根本不会出现，而上面那个按钮是唯一能救它的东西）；
+    //   ② 收摊还有个更硬的坏处：**旧标签页会失效**（收摊即作废口令），人正开着的那一页连按钮都点不动了。
   }
 
   // llbotGone 时不查死会话：checkDeadSession 一旦命中就**占用 15 分钟冷却额度**（见其注释），
@@ -2833,8 +2891,17 @@ async function healthCheck() {
 // === 启动 ===
 acquireLock();
 process.on('exit', releaseLock);
-process.on('SIGINT', () => { flushPendingLzt(true); releaseLock(); process.exit(0); });
-process.on('SIGTERM', () => { flushPendingLzt(true); releaseLock(); process.exit(0); });
+// 两条信号路径也各收一次扫码页（同 checkShutdownFlag 的理由：页面托在本进程里）。
+//   ⚠️ 这两行从前是**逐字重复**的两条箭头函数（改一条忘一条 = 两条信号行为不一致）。收成一个
+//   shutdown() 两个人共用；退出顺序照旧：先冲待写的对话，再收页面，最后放锁退出。
+function shutdown() {
+  flushPendingLzt(true);
+  try { stopQrServe(); } catch (e) { /* ignore */ }
+  releaseLock();
+  process.exit(0);
+}
+process.on('SIGINT', shutdown);
+process.on('SIGTERM', shutdown);
 
 console.log(`[watch] v2 开始监听 LLBot 日志...`);
 console.log(`[watch] 日志目录: ${LOG_DIRS.join(', ')}`);
@@ -2845,6 +2912,22 @@ console.log(`[watch] 健康检查: 每 ${HEALTH_CHECK_MS / 60000} 分钟 → ${H
 
 loadCheckpoint();
 console.log(`[watch] Checkpoint 已加载: ${Object.keys(checkpoint.files).length} 个文件, ${checkpoint.unDistilled} 条待提炼`);
+
+// === 扫码页常驻（2026-10-02）===
+// 从"两档判决时才拉起来"改成"watch 活着就一直开着"，理由见 qr-serve.js 文件头：
+//   最需要这个页面的那一刻（LLBot 不产生码、判的是"有歧义"档）恰恰是旧规则下它不出现的时刻。
+// ⚠️ 必须走收口函数 startScanPage()，**不许裸调 startQrServe**（qr-serve.test.js 静态钉着）——
+//   裸调会漏掉 uin / dataDir，那个按钮就变成"点了报错"。
+// ⚠️ 放在首轮 healthCheck() **之前**：这一行不依赖登录态（页面读不到时会显示"登录态还没判出来，
+//   最多等 1 分钟"），先摆上页面比先判登录态有用 —— 首轮 healthCheck 要跑几秒到几十秒。
+// ⚠️ 幂等：那两档判决回头再调 startScanPage() 只会拿到"已在运行"。
+// 失败**不拦启动**：扫码页是救急通道，不是 watch 的立命之本（绑不上就写 health.log，见 onBindError）。
+try {
+  const qr = startScanPage();
+  console.log(`[watch] 📱 扫码页常驻: ${qr.url}（${qr.note}）`);
+} catch (e) {
+  console.log(`[watch] ⚠️ 扫码页常驻失败: ${e.message}`);
+}
 
 logModelConfig();
 scan();

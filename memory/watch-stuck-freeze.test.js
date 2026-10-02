@@ -230,8 +230,38 @@ test('② 接线：复位点只有一处 —— healthCheck 绿档，且在 snap
   assert.ok(iRelease > iGreen, '复位挂在绿档里');
   assert.ok(iRelease > iSnap,
     '复位点在 snapshotIfChanged **之后**（watch-selfheal.test.js 钉了这个间距，插中间会把那个钉子撑破）');
-  assert.ok(hc.includes('stopQrServe()'),
-    '★ 登录成功即收起扫码页（qr-serve.js 文件头写明它**不常驻**：挂着只会递出一张过期的码）');
+
+  // ── 扫码页：**绿档里不许再收摊**（2026-10-02 常驻，本条从前钉的是反过来的那句话）──
+  //   从前这里是 `assert.ok(hc.includes('stopQrServe()'))`：登录成功即收摊，免得挂着一张过期的码。
+  //   那天之后改了主意，理由是**那条旧规则恰好会在最需要页面的一刻把页面关掉**：2026-10-02 的实事
+  //   是 LLBot 陷在死会话恢复循环里、**一张码都不产生**，而 watch 判的是"有歧义"档（不是这两档冻结）
+  //   ⇒ 旧规则下页面根本不会出现，而那上面「清死会话 + 重出码」是唯一能救它的东西（见 qr-serve.js 文件头）。
+  //   代价（页面上那张早就过期的码）改由页面自己承担：绿档结论是 idle、横幅翻成"✅ 不需要扫码"、
+  //   码被藏起来。于是**这两条判据一起才成立** —— 一句"常驻"没配上面那些，就是在挂一张骗人的码。
+  //   ⚠️ 区间用**下一条真代码**收尾（`const dead = llbotGone …`），不估长度：估错了区间就恒真、断言变摆设
+  //      （本仓 gate-vacuity-check 那条教训）。hc 已去注释 ⇒ 不会踩"裸标识符被注释命中"。
+  const iDead = hc.indexOf('const dead = llbotGone ? null : checkDeadSession(');
+  assert.ok(iDead > iGreen, '绿档块的结束锚点在（改了就更新这里）');
+  assert.ok(!hc.slice(iGreen, iDead).includes('stopQrServe()'),
+    '★ 绿档里**不许**收摊 —— 常驻的要点就是"登录成功也照挂着"（谁把 stopQrServe() 塞回来，这条红）');
+});
+
+test('② 接线：扫码页在启动段常驻、在退出路径收摊（2026-10-02 常驻）', () => {
+  // 常驻的两个端点缺一不可：启动时不拉 = 常驻根本没发生；退出时不收 = 那句 import 变成死引用，
+  //   而且"谁在用 :3099"就没有交代（页面托在 watch 进程里，进程一走端口本来也会没，但那是巧合不是设计）。
+  // ⚠️ 位置用**区间**判，不用 `indexOf('const qr = startScanPage();')`：本文件里那串字样
+  //   在别的判决分支里也出现过（缩进不同、更靠前），indexOf 会命中**它们** ⇒ 断言看着在管"启动段"，
+  //   其实管的是别处，删掉启动段那次调用照样绿（写本条时当场栽过：变异 M10 没变红才发现）。
+  //   区间两头都是**真代码行**：loadCheckpoint() 之后、首轮 healthCheck() 之前 —— 只有启动段落在这里。
+  const iCp = CODE.indexOf('\nloadCheckpoint();');
+  const iFirstHealth = CODE.indexOf('\nhealthCheck();');
+  const iStart = CODE.lastIndexOf('startScanPage();');
+  assert.ok(iCp > 0 && iFirstHealth > iCp, '区间两头的锚点都在（改了就更新这里）');
+  assert.ok(iStart > iCp && iStart < iFirstHealth,
+    '★ 启动段调了 startScanPage()（走收口函数，不是裸调 startQrServe）：必须在 loadCheckpoint() 之后、'
+    + '首轮 healthCheck() 之前 —— 页面不依赖登录态，先摆上比先判登录态有用');
+  assert.ok(CODE.includes('stopQrServe();'),
+    '★ 退出路径收摊 —— stopQrServe 不是死引用（import 了却没人用就是谎）');
 });
 
 test('② qr-serve 两个函数都引进来、且真的导出', () => {

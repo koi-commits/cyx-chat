@@ -77,7 +77,7 @@ async function waitUp(url) {
 //   这张页面是纯字符串模板、没有 DOM，所以能跑的只有这个纯函数（它只依赖两个常量）。
 //   抽不出来就返回 null，由调用方**报红**而不是静默跳过 —— 静默跳过正是空断言的温床。
 function extractVerdictText(page) {
-  const consts = page.match(/const REFRESH_S=\d+, STALE_EXTRA_S=\d+;/);
+  const consts = page.match(/const REFRESH_S=\d+, STALE_EXTRA_S=\d+, LOGIN_CHECK_S=\d+;/);
   const fn = page.match(/function verdictText\(s\)\{[\s\S]*?\n\}/);
   if (!consts || !fn) return null;
   try {
@@ -229,7 +229,20 @@ async function partB() {
       /作废/.test(vt({ verdict: 'stale', age: REFRESH_S + STALE_EXTRA_S + 1 }).t), true);
     check('   B③\'\' 拿不到码时染红并说出门道（不许把"没码"显示成正常）',
       vt({ verdict: 'unknown', age: -1, msg: '日志里还没有二维码行' }).c, 'bad');
+    // 【2026-10-02 常驻新增】idle = 登录态是绿的。这时日志里那张码是**上一轮登录的残骸**，
+    //   按码龄判会得到"已经 N 分钟没换过码、八成卡住了"——**对着一份登着的好系统喊故障**，
+    //   而它指向的是那个**不可逆**的按钮。所以 idle 档一个字都不许说（顶部横幅会讲登录态）。
+    //   变异检验：把 verdictOf 里 `if (loggedIn) return 'idle'` 删掉 ⇒ B④ 的 idle 那条与这里的
+    //   C⑧（green ⇒ verdict idle）一起变红。
+    check('   B③\'\' idle（登录着）⇒ 不拿码龄下结论、更不许出现"卡住了"那类词',
+      { t: vt({ verdict: 'idle' }).t, c: vt({ verdict: 'idle' }).c, alarm: /卡住|八成|作废/.test(vt({ verdict: 'idle' }).t) },
+      { t: '', c: '', alarm: false });
   }
+  // B③'' innermost：idle 时把那张残骸码**藏起来** —— 摆着一张扫了没用的码只会招人真去扫。
+  //   这条只能静态钉（tick 要 DOM 才跑得起来），所以锚点用**整行代码**、且当场做变异：
+  //   把 'none':'block' 换成 'block':'none' ⇒ 这里必须红（片面的"含某串"断言挡不住方向写反）。
+  check('   B③\'\'\' idle 时页面把码藏起来（wrap 的 display 由 idle 决定，方向不许反）',
+    page.includes("document.getElementById('wrap').style.display=idle?'none':'block';"), true);
 
   // B③''' 【发出去的页面脚本必须真的能跑】—— 2026-09-28 现场：lzt 在手机上打开 100.76.205.5:3099
   //   **不出码**，页面永远停在"连接中…"、二维码位置是个裂图。根因不是网络（手机到 :3099 的 TCP
@@ -247,8 +260,8 @@ async function partB() {
 
   // B④ /state：JSON，且**只给长度不给 token**
   const st = await (await fetch(r1.url + '/state')).json();
-  check('   B④ /state 有 ok/age/hiRes/verdict/canRequeue 必需键',
-    ['ok', 'age', 'hiRes', 'verdict', 'canRequeue'].every(k => k in st), true);
+  check('   B④ /state 有 ok/age/hiRes/verdict/canRequeue 必需键（+常驻新增的 login/requeueWhy）',
+    ['ok', 'age', 'hiRes', 'verdict', 'canRequeue', 'login', 'requeueWhy'].every(k => k in st), true);
   const stRaw = JSON.stringify(st);
   check('   B④ /state **不含** token 明文（无 api.2dcode.biz / 无 k=）',
     { a: stRaw.includes('api.2dcode.biz'), b: /[?&]k=/.test(stRaw) }, { a: false, b: false });
@@ -299,6 +312,10 @@ async function partC() {
   const r1 = startQrServe({
     port: TEST_PORT, hosts: LOOP,
     uin: '3981196346', dataDir: dir,
+    // ⚠️ 2026-10-02 起「能不能按」多了**第三件事**：此刻确实登不上（pressVerdict 认 red/yellow）。
+    //   不给它，这一档再齐也只是"按钮灰着"——所以下面每条要断言 canRequeue=true 的用例都得注入它。
+    //   真实来源是 watch 的 lastLoginInfo（判据 owner 是 llbot-login-state.js），这里给个红的替身。
+    getLoginState: () => ({ state: 'red', text: '⚠ 测试替身：LLBot 登不上', at: Date.now() }),
     onQuarantine: ({ dataDir: d, uin: u }) => {
       order.push(['q', d, u]);
       return { ok: true, existed: true, src: 's', dst: 'd', note: '已改名 qq-session-3981196346.json.dead-20260928（替身）' };
@@ -364,11 +381,22 @@ async function partC() {
   //   因为两处调用点在两个函数里，行为断言只跑得住其中一条路。
   {
     const src = fs.readFileSync(path.join(__dirname, 'qr-serve.js'), 'utf8');
-    const n = src.split('quarantineFn !== noDataDir').length - 1;
+    const n = src.split('quarantineFn === noDataDir').length - 1;
     check('   C⑤\'\' 「能不能按」的判据在 qr-serve.js 里只出现一次（两份拷贝必然漂）', n, 1);
-    check('   C⑤\'\' 两处要它的地方都走同一个函数（不许各自内联）',
-      { qrResult: /canRequeue: canPress\(\)/.test(src), state: (src.split('canRequeue: canPress()').length - 1) },
-      { qrResult: true, state: 2 });
+    // 2026-10-02 /simplify：这条从前钉的是 `canRequeue: canPress()` 出现两次。现在「能不能按」与
+    //   「不能按时为什么」收进同一个 pressVerdict()（一次给出 {ok, why}），两处出口读同一份结果 ——
+    //   从前 canPress 判树、requeueWhy 把同一棵树重写一遍，给"能按"加一条就会让页面上那句
+    //   "为什么"**静默说错**（而它是唯一的解释）。老的三个函数名一律不许再冒出来。
+    check('   C⑤\'\' 判据只有 pressVerdict 一处定义，老的那几个判据函数不许回来',
+      { defs: (src.match(/function pressVerdict\(/g) || []).length,
+        stale: (src.match(/function (canPress|loginIsBad|requeueWhy)\(/g) || []).length },
+      { defs: 1, stale: 0 });
+    check('   C⑤\'\' 两处出口都**读它的结果**：qrResult 读 `.ok`，/state 的两条返回路径共用同一份快照',
+      { qr: (src.match(/canRequeue: pressVerdict\(\)\.ok/g) || []).length,
+        // "能不能按"与"为什么不能按"必须**成对**从同一次调用里出来：
+        //   这正是收掉 requeueWhy 的目的 —— 分成两次判，就可能一个说亮、一个说"因为登着"。
+        state: (src.match(/canRequeue, requeueWhy,/g) || []).length },
+      { qr: 1, state: 2 });
   }
 
   // C⑥ 给了 dataDir 就真的接上真货 —— 用**临时目录里一份真文件**验，替身测不出这个。
@@ -395,6 +423,91 @@ async function partC() {
   const stale = await fetch(`${r4.url}/requeue?t=${tok}`, { method: 'POST' });
   check('   C⑦ 重启扫码页后，**上一轮的口令作废** ⇒ 403', stale.status, 403);
   check('   C⑦ 旧口令只被拒、没有触发任何动作', restarts3, 0);
+
+  // C⑧ 【2026-10-02 常驻新增】登录态闸门。
+  //   为什么非有不可：从前这个按钮只出现在"反正已经坏了"的那两档，现在**常驻** ⇒ 它一直挂在页面上，
+  //   而它背后是不可逆地替掉免扫码凭据。所以"能不能按"多了一条判据：此刻**确实登不上**。
+  //   两个方向都要钉：绿档**不许**按（按了毁掉一份好凭据），红/黄**必须**能按（那一档正是要清死会话的档）。
+  //   ⚠️ 判据只有一份（qr-serve 的 pressVerdict → loginKind，读 watch 递进来的快照）—— 注入的替身就是那条接口。
+  //   变异检验：把 loginKind 的 bad 那一档去掉 ⇒ 下面 red 那条变红；把 green 那一档去掉 ⇒ green/verdict 两条变红。
+  stopQrServe();
+  let loginNow = { state: 'red', text: '⚠ 测试：:3001 端口不通', at: Date.now() };
+  let restarts4 = 0;
+  const r5 = startQrServe({
+    port: TEST_PORT, hosts: LOOP, uin: '3981196346', dataDir: dir,
+    onQuarantine: () => ({ ok: true, existed: false, note: '没有会话文件要清' }),
+    onRequeue: () => { restarts4++; return '重启（测试）'; },
+    getLoginState: () => loginNow,
+  });
+  if (!await waitUp(r5.url)) {
+    console.log('❌    C⑧ 服务没起来，跳过'); failed++; stopQrServe(); fs.rmSync(dir, { recursive: true, force: true }); return;
+  }
+  const gate = async () => (await (await fetch(`${r5.url}/state`)).json());
+  {
+    const red = await gate();
+    check('   C⑧ red（登不上：端口不通）⇒ 按钮**亮着**（这一档正是要清死会话的档）',
+      red.canRequeue, true);
+    check('   C⑧ red ⇒ requeueWhy 为空（亮着就不该有"为什么不能按"）', red.requeueWhy, null);
+    check('   C⑧ /state 把登录态原样递给页面（state + 人话 + 判了多久）',
+      { s: red.login && red.login.state, t: red.login && red.login.text,
+        age: typeof (red.login && red.login.ageS) },
+      { s: 'red', t: '⚠ 测试：:3001 端口不通', age: 'number' });
+
+    loginNow = { state: 'green', text: '已登录（qq-session-3981196346.json）', at: Date.now() };
+    const green = await gate();
+    check('   C⑧ ★ green（登着）⇒ 按钮**灰掉** —— 常驻之后它一直挂在页面上，不能靠"手别抖"',
+      green.canRequeue, false);
+    check('   C⑧ ★ green ⇒ 灰的原因写在页面能读到的地方（不给一个不解释的灰钮）',
+      /登着|不需要扫码/.test(green.requeueWhy || ''), true);
+    check('   C⑧ ★ green ⇒ 结论是 idle（不再拿"这张码 N 分钟没换"去吓人 —— 那是上一轮的残留）',
+      green.verdict, 'idle');
+    // 绿档还要**快返**：常驻之后"页面开着 + 系统好着"是常态，而这一档下码是藏起来的 ⇒ 扫日志
+    //   那 15ms / 1.5MB 全白烧（页面 2 秒一拉）。mtime=0/ok=false 就是"没去扫"的可观测痕迹。
+    check('   C⑧ ★ green ⇒ /state 快返、不扫日志（mtime=0、ok=false）',
+      { mtime: green.mtime, ok: green.ok }, { mtime: 0, ok: false });
+
+    loginNow = { state: 'yellow', text: '⚠ 登录态未知', at: Date.now() };
+    check('   C⑧ yellow（:3001 在听但没有 cyx 会话文件）⇒ 亮着 —— 被顶号后适配器仍占端口正是这一档',
+      (await gate()).canRequeue, true);
+
+    loginNow = { state: 'booting', text: '刚启动，宽限期内', at: Date.now() };
+    check('   C⑧ booting（watch 刚拉起 llbot，宽限期内）⇒ 灰着（这一档还没判完，不许清会话）',
+      (await gate()).canRequeue, false);
+
+    // ★ 最要紧的一条：**还没判出来**（watch 刚起 / 刚重启）也必须灰着。
+    //   松成"不是绿就放行"⇒ 那一刻按下去清的可能是**一份完好的会话**（免扫码凭据就这么没了）。
+    loginNow = null;
+    const unknown = await gate();
+    check('   C⑧ ★ 登录态还没判出来（watch 刚起）⇒ 灰着（不许"不明就放行"）',
+      unknown.canRequeue, false);
+    check('   C⑧ ★ 这一档要如实说"还没判出来"，而不是含糊其辞',
+      /还没判出来/.test(unknown.requeueWhy || ''), true);
+  }
+  // C⑧' 注入器抛错不许把 /state 一起带走（页面每 2 秒拉一次，一次抛错 = 整页停在"服务断开"）
+  stopQrServe();
+  const r6 = startQrServe({
+    port: TEST_PORT, hosts: LOOP, uin: '3981196346', dataDir: dir,
+    onQuarantine: () => ({ ok: true, existed: false, note: 'x' }), onRequeue: () => 'x',
+    getLoginState: () => { throw new Error('替身炸了'); },
+  });
+  if (!await waitUp(r6.url)) { console.log('❌    C⑧\' 服务没起来，跳过'); failed++; }
+  else {
+    const boom = await (await fetch(`${r6.url}/state`)).json();
+    check('   C⑧\' 登录态读取器抛错 ⇒ 当"读不到"处理（灰着），但 /state 照常 200',
+      { can: boom.canRequeue, verdict: typeof boom.verdict }, { can: false, verdict: 'string' });
+  }
+  // C⑧'' 完全没注入（.scratch/qr-now.js 手动起页面那条路）⇒ 读不到 ⇒ 灰着，且原因不是"登着"
+  stopQrServe();
+  const r7 = startQrServe({
+    port: TEST_PORT, hosts: LOOP, uin: '3981196346', dataDir: dir,
+    onQuarantine: () => ({ ok: true, existed: false, note: 'x' }), onRequeue: () => 'x',
+    // getLoginState 刻意不给
+  });
+  if (!await waitUp(r7.url)) { console.log('❌    C⑧\'\' 服务没起来，跳过'); failed++; }
+  else {
+    const noInj = await (await fetch(`${r7.url}/state`)).json();
+    check('   C⑧\'\' 没注入登录态 ⇒ 灰着（手动起的页面同样不许按那个不可逆的钮）', noInj.canRequeue, false);
+  }
 
   stopQrServe();
   fs.rmSync(dir, { recursive: true, force: true });
@@ -431,15 +544,66 @@ function partE() {
   const direct = [...W.matchAll(/(?<!function )startQrServe\(/g)]
     .map(m => W.slice(0, m.index).split('\n').length)
     .filter(ln => !W.split('\n')[ln - 1].trim().startsWith('//'));
-  const HELPER_LINE = '  return startQrServe({ onRequeue: manualRequeue, uin: qq.cyx, dataDir: LLBOT_DATA_DIR });';
+  // 2026-10-02：收口函数里那次 startQrServe 由**单行**变多行（多了 getLoginState / onBindError），
+  //   所以锚点不能再用"整行 从 return 到 });"那一串 —— 现在钉**这一行**（它是多行调用的第一行，
+  //   且只此一处）。⚠️ 仍是整行代码、不是裸标识符（注释里提一句 startQrServe 不该让断言变真）。
+  const HELPER_LINE = '  return startQrServe({';
   // ⚠️ watch.js 是 **CRLF**：不剥行尾的 `\r`，`===` 永远不等，锚点会静默变成 -1
   //    （第一版就这么红的；本仓"锚点写歪 ⇒ 断言恒真"的坑正是这一类，所以这里连"找着了几个"
   //    一起断言 —— direct 为空时下面那条 filter 会**恒真**，不能只靠它）。
   const inHelper = W.split('\n').findIndex(l => l.replace(/\r$/, '') === HELPER_LINE) + 1;
   check('   E① 锚点找着了（没找着就是锚点写歪了，不是代码错了）', inHelper > 0, true);
+  check('   E① 这一行只出现一次（否则下面那条"只有一处调用"的断言是假的）',
+    W.split('\n').filter(l => l.replace(/\r$/, '') === HELPER_LINE).length, 1);
   check('   E① startQrServe 只有 startScanPage 里那一处调用（其他都得走 startScanPage）',
     direct.filter(ln => ln !== inHelper), []);
-  check('   E① startScanPage 确实把 manualRequeue 注了进去', W.includes(HELPER_LINE), true);
+  check('   E① startScanPage 确实把 manualRequeue 注了进去',
+    /return startQrServe\(\{\s*\n\s*onRequeue: manualRequeue,/.test(W), true);
+
+  // E①'' 【2026-10-02 常驻新增】常驻 = 页面从启动那一刻就挂着，而它上面有个**不可逆**的按钮。
+  //   所以那两样注入**缺一不可**，且都只在 startScanPage 这一处：
+  //     · getLoginState ⇒ 页面才知道现在登得上登不上（绿档灰按钮、红档才亮）；
+  //     · onBindError   ⇒ :3099 绑不上时能在 health.log 留一行（从前只有控制台一行，等于无声）。
+  //   变异检验：删掉 getLoginState 那一行 ⇒ 第一条红；删掉 onBindError 的写日志体 ⇒ 第二条红。
+  check('   E①\'\' startScanPage 把 lastLoginInfo 作为登录态递给页面（缺 ⇒ 按钮永远灰，功能等于没有）',
+    W.includes('getLoginState: () => lastLoginInfo,'), true);
+  //   ⚠️ 锚点用 `state: loginKey,`（healthCheck 那一份**独有**的形状），不用裸的 `lastLoginInfo = {`
+  //     —— 后者在 restartLLBot 里又长出一份（见 E⑤），两处都命中 ⇒ 这条断言对"到底谁在写"失去分辨力。
+  check('   E①\'\' lastLoginInfo 由 healthCheck 每轮写（不是别处造的第二份判据）',
+    /lastLoginInfo = \{\r?\n    state: loginKey,/.test(W), true);
+  check('   E①\'\' 绑不上端口会在 health.log 留痕（"扫码页等于没有"不许只落控制台）',
+    W.includes('onBindError: (note) => {') && /onBindError[\s\S]{0,600}writeHealthLog\(/.test(W), true);
+  // E⑤ 【2026-10-02 常驻当天补】重启一开始就把那份缓存置成 'booting'。
+  //   为什么是安全要件而不是锦上添花：缓存每 60 秒才由 healthCheck 写一次，而"人正站在页面前按按钮"
+  //   的时刻恰恰落在窗口里 —— 22:11 实测：22:11:29 按下「清死会话 + 重出码」→ 22:11:42 扫码登录成功，
+  //   可缓存要到 22:12:22 才翻绿，中间 40 秒页面是"⚠ 现在登不上 + 那个**不可逆**的钮亮着"。
+  //   'booting' 不算"登不上"（canPress 只认 red/yellow）⇒ 按钮立刻灰。
+  //   位置断言（在 killLLBotAll 之前）+ 形状断言（state: 'booting'）一起用：
+  //     · 只查形状 ⇒ 谁把它挪到 kill 之后（等于没置）也照样绿；
+  //     · 只查位置 ⇒ 置成 'red' 也能过，而那正是要防的那件事。
+  {
+    const iFn = W.indexOf('async function restartLLBot(');
+    const iMark = W.indexOf("    state: 'booting',", iFn);
+    const iKill = W.indexOf('killLLBotAll();', iFn);
+    check('   E⑤ restartLLBot 在杀掉旧实例**之前**就把登录态置成 booting（60 秒缓存窗内按钮必须灰）',
+      iFn > 0 && iMark > iFn && iKill > iMark, true);
+  }
+  // E①''' 常驻的两个端点：启动段真拉、退出路径真收。**走收口函数**（不许裸调 startQrServe）。
+  //   ⚠️「启动段」那一条**只在 watch-stuck-freeze.test.js 里钉**（用 loadCheckpoint()→首轮
+  //     healthCheck() 的**区间锚点**）。本文件里 `const qr = startScanPage();` 这串字样在那两档
+  //     判决分支里也出现（缩进不同、更靠前）⇒ 用 indexOf/正则在**全文件**里找，删掉启动段那次
+  //     调用照样绿（写这条时当场栽过：变异 M10 没变红才发现）。同一判据不在这里再抄一份 ——
+  //     两份拷贝只改一份 = 没改，本仓为这个栽过一整天。
+  {
+    // 三条退出路径收在**两处调用**：checkShutdownFlag 一处 + SIGINT/SIGTERM 共用的 shutdown() 一处。
+    //   ⚠️ 这条计数断言**同时**管着"绿档里不许再收摊"：常驻的要点就是"登录成功也照挂着"，
+    //   谁把 stopQrServe() 塞回绿档，计数立刻变大 ⇒ 红。（比写一条"绿档区间内不含 X"的正则可靠 ——
+    //   那种写法一旦区间长度估错就恒真，本仓为"恒真断言"栽过。）
+    // ⚠️ 只数**代码行**：注释里提一句 `stopQrServe();`（带分号）不该被算进去，否则会以
+    //   "有人把绿档收摊塞回来了"的名义误报。判据 = 该行去掉缩进后不以 `//` 开头。
+    const n = W.split('\n').filter(l => l.includes('stopQrServe();') && !l.trim().startsWith('//')).length;
+    check('   E①\'\'\' stopQrServe() 只在 2 处退出路径上（绿档那条收摊已删，塞回去 ⇒ 这里变大）', n, 2);
+  }
 
   // E①' **dataDir 必须显式传**：qr-serve 的「清死会话」只在收到它时才接上真货，漏传 ⇒
   //    按钮变成"点了报没被告知目录"（安全，但功能等于没有）。这一行是那条接线的唯一锚点。
