@@ -330,12 +330,12 @@ ${recentLines}
   if (opsFacts && opsFacts.trim() && opsFacts.trim() !== '无') {
     const opsBlocks = parseOpsBlocks(opsFacts);
     if (opsBlocks.length > 0) {
-      if (FIXTURE && !TECH_LOG_OVERRIDE) {
-        // 彩排且没给 --tech-log → 只预览不写
-        console.log('[distill] [彩排] tech-log 将追加（预览）:');
+      if (PREVIEW && !TECH_LOG_OVERRIDE) {
+        // --dry / 彩排且没给 --tech-log → 只预览不写
+        console.log(`[distill] [${FIXTURE ? '彩排' : '--dry'}] tech-log 将追加（预览）:`);
         console.log(buildOpsSections(opsBlocks, today));
       } else {
-        // 真实运行 或 彩排指向沙箱路径 → 写入（原子写 + 重建速查表）
+        // 真实运行 或 显式指向沙箱路径 → 写入（原子写 + 重建速查表）
         runOrDefer('tech-log', () => writeOpsToTechLog(opsBlocks, today));
       }
     } else {
