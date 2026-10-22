@@ -127,11 +127,26 @@
 
 ---
 
-## 8. 彩排验证（fixture）
+## 8. 彩排与 CLI 标志
 
-- `--fixture <path>`：假对话替代真实日志，绝不写真实文件（原有）
-- `--dry`：预览不写入（原有）
-- 新 CLI：`--gen-now`（只重建 memory-now）、`--persona-check`（章节体检）、`--migrate`（一次性迁移）
+`distill.js` 的全部命令行标志（`memory/distill/constants.js` 解析、`main.js` 分派）：
+
+| 标志 | 用途 |
+|------|------|
+| （无） | 正常提炼：取对话日志最近 300 行 → 改进笔记 / 新人设事实 / 操作事实 → 写 supplements、tech-log、lang-habits、索引、memory-now |
+| `--log <path>` | 覆盖输入对话日志路径（默认取活动日志，找不到回退 `cyx-conversation-log.md`） |
+| `--fixture <path>` | 彩排：用假对话替代真实日志，`PREVIEW=true`，绝不写真实记忆文件；tech-log / lang-habits 需另给 `--tech-log` / `--lang-habits` 指向沙箱才写 |
+| `--dry` | 预览，不写入 supplements、索引、tech-log 与 lang-habits（打印将要写入的内容）；显式给 `--tech-log` / `--lang-habits` 沙箱路径时才写 |
+| `--force` | 正常提炼时忽略"今天已提炼过"的检查；配 `--persona-check` 时忽略 7 天体检节流 |
+| `--bootstrap` | 从 `cyx-persona-supplements.md` 回填全部已有事实到索引（重建索引用） |
+| `--gen-now` | 只重建 `memory-now.md`，不调 API、不读日志；配 `--dry` 则只打印 |
+| `--persona-check` | 章节体检：按本地规则生成画像卡更新提案，不调 API；默认 7 天节流，`--force` 强制跑，`--dry` 只打印 |
+| `--migrate` | 一次性迁移：实体归一化 + 既有重复合并；不读对话日志 |
+| `--tech-log <path>` | 覆盖 tech-log 输出路径（彩排指向沙箱时用） |
+| `--lang-habits <path>` | 覆盖 lzt 语言习惯库输出路径（彩排指向沙箱时用） |
+| `--confirm` / `--reject` / `--replace` | 记忆纠错层审阅命令，**只允许从 CLI 走**；watch 只传 `--force`，对话管道永远触发不到它们 |
+
+彩排不变量：`--fixture` 或 `--dry` 都会置 `PREVIEW=true`；未显式覆盖输出路径的原料文件只打印预览。
 
 ---
 
@@ -153,3 +168,36 @@
 | ③ SKILL.md 加载清单分层（L2 常驻 / L1 按需） | ✅ 启动成本 ~222KB→~73KB |
 | ④ 章节体检 + 提案（--persona-check + 步骤 6.5 + 审批流） | ✅ 0 误报（余璟瑶案例已修） |
 | ⑤ 里程碑 pin + 90 天归档 | ✅ 49/416 命中，永不归档 |
+
+---
+
+## 11. 写入与提交点（五流写入，2026-08-15 收口）
+
+> 2026-10-22 自根 `CLAUDE.md` 迁移，原文事实未改写。
+
+一次 distill 共写 6 文件（`supplements` / `tech-log` / `lang-habits` / `index.json` / `index.md` / `memory-now.md`），全部 tmp→rename **单文件原子写**（崩溃不写半截）。
+
+- **`index.json` 是唯一提交点 + 唯一需备份的真相源**：写前滚动备份 `.bak-1..5`，损坏时自恢复。
+- **`index.md` / `memory-now.md` 是纯派生**：重新 generate 即恢复。
+- **`supplements` / `tech-log` / `lang-habits` 是 append 原料**：checkpoint 重放 + **内容级去重**幂等（2026-08-15 补）。
+- **不做跨文件事务**：文件系统没有真正的多文件原子提交，跨文件 manifest 属过度设计。
+
+---
+
+## 12. tech-log 操作档案（定位 / 排除规则 / 速查表）
+
+> 2026-10-22 自根 `CLAUDE.md` 迁移；实现以 `memory/distill/techlog.js` 与 `memory/distill/main.js` 为准。
+
+**位置**：`技术档案\tech-log.md`（与对话日志、`memory-index.json` 同属记忆库根目录）。
+
+**定位：宽容的地图，不是真相源。** 原始真相在 `cyx-conversation-log.md`；tech-log 只求"能按关键词找到大概"，写错或过时无害，不要求逐字准确。
+
+**写入（distill 步骤 2.5）**：
+
+- 位置在 `main.js` 主流程"无新人设事实 return"**之前** ⇒ 纯技术对话（没有人设事实）也照样成文。
+- 单独调 API 提取"lzt 委托 cyx 完成的技术协作任务"（网络/电脑/手机/配置/账号等实操）。提取标准须**同时满足**：是一个具体技术活，且对话中出现「任务 / 关键配置 / 命令·路径 / 结果」至少 2 项；纯闲聊、纯感情表达不提取。
+- 按 `## YYYY-MM-DD · 主题` 分节写入；写前按"日期 + 主题"节头做**内容级去重**（checkpoint 重放幂等）；原子写（`atomicWriteSync`）。
+
+**排除规则（与情感记忆分离）**：人设事实提取的 prompt 明确**不提取**技术协作类能力描述（"cyx 会配代理""cyx 能修电脑"）与具体操作细节（命令、路径、配置参数、账号）；只保留关系层面的发展（如"lzt 把手机交给 cyx 全权操作"）。⇒ 技术细节进 tech-log，关系叙述进 supplements / 索引。
+
+**关键词速查表**：文件顶部 `## 关键词速查` 由 `rebuildKeywordTOC()` 在**每次写入时自动重建**——扫描全部 `## 日期 · 主题` 节，从标题与正文抽关键词生成表格。**不许手动维护**：下一次写入会整表重建，手改必被覆盖。

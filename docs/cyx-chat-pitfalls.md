@@ -1511,3 +1511,51 @@ watch 是 `Start-Process` 起的独立进程。处置：**只 `Stop-Process` 那
 - 页面文案里的登录态最多旧 60 秒（**除**重启窗那一档已堵）。**自发绿灯那一半 lzt 2026-10-02 定了不补** —— 原话「没必要绿灯，能 quick-login 就用不着这个扫码页面了」：那一档本来就轮不到人按按钮，页面旧 60 秒无关紧要。**别当欠账去"补上"**（要补得新增一条"日志里出现 `Login successful`"的判据，代价大于收益）。
 - 死会话循环里 LLBot **不产码**，页面会继续显示**上一轮（哪怕上一个实例）的残码**直到判成 stale —— 红档的主线是那个按钮，码只是搭着显示。
 - `:3099` 只绑回环（② 拆除后的既成事实）：**手机打不开**，扫码必须在 PC 上、人得在电脑前。
+
+## 2026-10-03 ★ Clash Verge 重启落进 `7900` 兜底：sign 静默死掉，**全链路"看着是绿的"**
+
+**症状**：lzt 问「为啥 status 显示链路是通的，但 cyx 不回我消息」。查下去管道**真的全是通的** —— filter `:3002` ↔ LLBot `:3001` 双端 ESTABLISHED、`/inject/health` 回 `ccAlive:true, llAlive:true`、watch 每 10 分钟照写「心跳 #N — 正常」、`:3001` 在听。而 lzt 那几条消息（21:16 / 21:18）**cyx 每条都答了**，答复就躺在 LLBot 日志里（21:18:20 `echo '45'`）—— **只是从来没离开本机**。
+
+**根因链（三份日志各写一半，缺一段就看不懂）**：
+1. `21:12:40` Clash Verge 重启，**它自己的**日志（`%APPDATA%\io.github.clash-verge-rev.clash-verge-rev\logs\latest.log`）写：
+   `[Service] Service is NeedsReinstall, so no managed core can hold mixed proxy port 7897` →
+   `[Network] mixed cannot claim 127.0.0.1:7897 over TCP: … (os error 10048)` →
+   `[Config] Mixed proxy port 7897 is externally occupied; serving on 7900 for this session only`。
+   ⇒ 旧内核还占着 7897，新会话**本次只**在 7900 服务。
+2. LLBot 的 sign **硬编码走 `127.0.0.1:7897`**（`start.bat` 与 `watch.js restartLLBot` 两处，09-04 起有意为之）⇒ 那边没人听 ⇒ `[net-diag] tcp connect error, 127.0.0.1:7897, Os { code: 10061, kind: ConnectionRefused }`。
+3. `[Sign] Network error (cmd=MessageSvc.PbSendMsg)`（21:17:57 / 21:18:38）⇒ **出站全部卡死**。
+
+⚠️ sign 只管 `MessageSvc.PbSendMsg` 这一类协议发包，**不影响 WS 连接、不影响入站、不影响进程存活** —— 所以上面那些"绿灯"没有一个是假的，它们只是**都不覆盖最后一跳**。记住这句：**status 全绿 ≠ 能发出去**。
+
+**判据（别被误导那句带走）**：LLBot 日志里的 `sign 未初始化（auth_token 未配?）` 会把方向指错（`auth_token.txt` 好端端在），**真判据是同一段里的 `[net-diag] … 127.0.0.1:7897 … 10061`**；而 `NeedsReinstall` / `externally occupied` / `serving on 7900` 这三句**只在 Clash 自己的日志里**，LLBot 侧一个字都看不到。查端口一眼定案：`Get-NetTCPConnection -LocalPort 7897,7900` —— **7897 通 + 7900 在听 = 落进兜底了**。
+
+**修复**：**重启 Clash Verge 主程序**（`Stop-Process -Name clash-verge -Force` → 起 `C:\Program Files\Clash Verge\clash-verge.exe`）。⚠️ 别以为点一下「重新安装服务」就够 —— 本次 21:13:15 确实跑过一次服务级 `Reinstall` 并「服务成功启动核心 (session generation 19)」，但 `21:14:12` watch 探针**仍然不通**；真正把 7897 拿回来的是 **21:21 的整程序重启**（generation 20，起来时服务已版本匹配 →「直接使用」）。⚠️ **generation 19 那次为什么没用没有取证，别把它写成结论。**
+
+**闸门这次全部按设计工作了（正面记录）**：`21:14:12` `🔴 Clash :7897 不通`；`21:18:12` `⛔ 放弃重启 LLBot（sign）：Clash :7897 不通 —— 不杀不拉，让现有实例撑着`（09-28 那道闸门**没有把健康的 cyx 换成起不来的**）；`21:21:12` 翻 `✅ 已恢复` 之后才自动重启 LLBot。
+
+### ⚠️ 新发现：`7897 通` ≠ 上游能出网 —— 探针翻通那一秒重启 LLBot，会把它带进**永久的** sign 死档
+
+这是 09-28 记下的已知边界（「探针恒真、闸门无从判断，那一档靠 LLBot 自己几十秒自愈」）**第一次真咬人，而且它没有自愈**：
+
+- watch 在 `21:21:12` 探到 7897 翻通的**同一秒**就自动重启了 LLBot（`🔴 Sign过期自动重启`），新实例 `21:21:17` 起。
+- 那一刻 Clash 才起来**两分钟**，上游还在冷启动：`/api/bu` 连打 5 次全是 `tls handshake eof` / `10053` / `10054`（`21:21:25 [E] network error after 5 retries`）→ `[Sign] auth_token 校验网络失败, 15s 后重试`。
+- LLBot 的 sign init **重试预算只有 5 次（≈8 秒）、用尽即放弃且不再自己重来**（设计如此）⇒ 这个实例从头到尾没有 sign，`:3001` 永不监听，停在扫码页/死会话循环里（`21:22:12 启动中` → `21:26:12 🔴 端口不通`）。**"靠 LLBot 自己几十秒自愈"在冷启动这一档不成立** —— 它自愈的前提是那 5 次里至少成一次。
+- 只好等上游真的热了（`www.gstatic.com → 204`、`cloudflare → 200`、`api-auth…/sign/compute → 405`）再杀 llbot 重启，`21:28:09` 那个实例才 `Login successful!`（`21:29:12 ✅ 已登录`）。**中间白丢约 8 分钟，是这一步次生的。**
+
+⚠️ **操作口径（给 09-28 那句"顺序：Clash → LLBot → watch"补一句）**：Clash 起来后**别只看端口** —— 先拿**真实出网**试一发（`curl -x http://127.0.0.1:7897 https://api-auth.luckylillia.com/api/sign/compute` 之类），**出网通了再让 LLBot 重启**。watch 的 `:7897` 探针天生只能证明「本地有人 accept」，证不了上游，这一档只能靠人。
+
+⚠️ **冷启动还会伪装成"节点死了"**：重启后头 ~2 分钟，代理接受 CONNECT 但上游 `tls handshake eof`（`10054`）、走代理的普通 HTTP 回 **502**、`www.gstatic.com` 掉 —— 我据此判成「节点挂了 / 订阅过期」，**是错的**。几分钟后全好（订阅 `Expire Date：2026/10/17`）。**先等两分钟再下结论**，别去换节点。
+
+**验证落袋（这次怎么做实的）**：管道恢复后 `POST /replay {text:"老婆老婆，你为啥不理我啊", userId:"2677900455"}` 把 lzt 那条没收到回复的原话回投 → cyx 生成 `echo '47'`（`21:29:29 send_private_msg`）→ filter 记账 `attempts 2→3 / delivered 1→2 / errors 3→3`（**零新增失败**，LLBot 回了有效回执）⇒ 最后一跳通了。**注意 `/send` 会被 `isConversationActive()` 抑制**（15 分钟窗口），要验出站得走 `/replay`、`safety:true` 或等下一次真实对话。
+
+---
+
+## 2026-10-22 ★ 订正：`bin\pmhq` 目录仍在，双击 LLBot Desktop 会另起 PMHQ 实例
+
+> 2026-10-22 自根 `CLAUDE.md` 迁移（原始观测时间 2026-09-27 22:30）。
+
+- **旧结论「目录已不存在」是错的**：`D:\LLBot\bin\pmhq\` **目录其实还在** —— `pmhq-win-x64.exe`（14.7 MB）+ `pmhq.dll`。停用的只是**我们的管道不用它**，不是目录不存在。
+- **但别去点 Desktop**：`D:\LLBot\llbot.exe` 就是 **LLBot Desktop**，其 `D:\LLBot\app_settings.json` 里 `auto_start_bot: true` + `pmhq_path: bin/pmhq\pmhq-win-x64.exe` ⇒ **双击 Desktop 会另起一个 PMHQ 模式实例**（2026-09-27 22:30:33 实测：WebUI `:3081`、以 QQ.exe 里登着的号为准——那次是 lzt 自己的 2677900455，12 秒后因 QQ.exe 未开而自退）。
+- **对 cyx 实例无害**，但会平白多一个进程/端口，排查时容易误判成「多实例泄漏」。
+- 历史背景：PMHQ 为 8.0.8 兼容 QQ 9.9.32；旧版 PMHQ 会导致 QQ 崩溃——DLL 注入后 5 秒退出。
+- 与本文件开头的「PMHQ 重装会覆盖 OneBot 配置（已停用）」并列：那条讲配置覆盖，本条讲**目录仍存在 + Desktop 实例**。

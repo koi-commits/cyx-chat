@@ -5,7 +5,7 @@ This file provides guidance to Codex when working with code in this repository.
 ## 项目概要
 
 **cyx-chat** — cyx AI 数字分身。QQ 桥（cc-connect + LLOneBot qq-protocol）。
-支持 QQ 表情（小黄脸 + 贴纸），详见 `skills/cyx-qq/references/qq-expressions.md`。
+支持 QQ 表情（小黄脸 + 贴纸），详见 `.claude/skills/cyx-qq/references/qq-expressions.md`。
 
 ## 启动时
 
@@ -46,7 +46,7 @@ This file provides guidance to Codex when working with code in this repository.
 
 ## cyx 能力扩展（2026-08-03 实施）
 
-cyx 已解锁四类"明确触发"式重工具，规则详见 `.Codex/skills/cyx-qq/SKILL.md` 的「⚙️ 重工具触发清单」+ 红线声明，具体操作看对应能力 skill。
+cyx 已解锁四类"明确触发"式重工具，规则详见 `.claude/skills/cyx-qq/SKILL.md` 的「⚙️ 重工具触发清单」+ 红线声明，具体操作看对应能力 skill。
 
 | 能力 | skill | 工具链 |
 |------|-------|--------|
@@ -61,7 +61,7 @@ cyx 已解锁四类"明确触发"式重工具，规则详见 `.Codex/skills/cyx-
 - **工具卡了最多重试一次**，不行就告诉 lzt"搞不定"+ 替代方案，不硬试
 - **转写模型名是 `qwen3-asr-flash`**（不是 `qwen-audio-3.0-asr-flash`，那个调用报 format is empty）
 - settings.json deny 已移除 WebSearch/WebFetch（真实 cyx 运行时是 bypass 本就全开；deny 只兜底普通模式，保留 rm/taskkill）
-- 本次改动备份：`.Codex/backup-cyx-capabilities-20260803/`
+- 本次改动备份：`.claude/backup-cyx-capabilities-20260803/`
 
 ## 操作纪律
 
@@ -77,7 +77,7 @@ cyx 已解锁四类"明确触发"式重工具，规则详见 `.Codex/skills/cyx-
 
 | 症状 | 可能原因 | 修复 |
 |------|---------|------|
-| cyx 不回消息（全部卡死） | 模型错配 / cc-connect 配置异常 | 检查 `C:\Users\ko'i\.cc-connect\config.toml` — model 当前应为 `deepseek-v4-flash`（全局 `~/.Codex/settings.json` 各档模型均映射 flash），`reset_on_idle_mins = 120`（**不要改成 0**，见下"操作纪律"） |
+| cyx 不回消息（全部卡死） | 模型错配 / cc-connect 配置异常 | 检查 `C:\Users\ko'i\.cc-connect\config.toml` — model 当前应为 `deepseek-v4-flash`、endpoint `https://api.deepseek.com/anthropic`（全局 `~/.claude/settings.json` 各档模型均映射 flash），`reset_on_idle_mins = 120`（**不要改成 0**，见下"操作纪律"） |
 | | deepseek API 超时 | 已加 `ANTHROPIC_TIMEOUT=120000`（2 分钟），超时后 Codex 报错而非永久卡死 |
 | cyx 不回消息 | cc-connect 不在运行 | watch.js 每 1 分钟检测 + 自动拉起 |
 | | Codex 卡死（session 无回复） | watch.js 读 session JSON — 新 session 90s 宽限期 + 3min 超时 → 杀 Codex+cc-connect → filter.js 回放最近 5 条消息（含已转发但未回复的） |

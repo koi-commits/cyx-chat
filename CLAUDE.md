@@ -7,6 +7,14 @@ This file provides guidance to Claude Code when working with code in this reposi
 **cyx-chat** — cyx AI 数字分身。QQ 桥（cc-connect + LLOneBot qq-protocol）。
 支持 QQ 表情（小黄脸 + 贴纸），详见 `skills/cyx-qq/references/qq-expressions.md`。
 
+## 贴纸系统
+
+- **文件位置**：`stickers/favorites/`（cyx 收藏贴纸，磁盘名 `(包名) 名.png`）、`stickers/from-lzt/`（自动收集的 lzt 贴纸，文件名 `<url md5 前 12 位>.<ext>`）、`stickers/sticker-library.json`（唯一贴纸库，collector 写、filter 读；路径解析统一走 `proxy/sticker-util.js`）。`stickers/market/`、`stickers/hd/` 是素材目录，运行时不读。
+- **入站识别**（`proxy/filter.js` 的 `sanitizeInbound`）：LLOneBot 贴纸段可能是 `market_face` 或 `mface`，`extractStickerIds()` 统一取 `packId = emoji_package_id | pack_id`、`emojiId = emoji_id | id`、`name = summary`，识别 key 是 `packId:emojiId`。按 key 查库：已有 `description` 就直接给 cyx `[贴纸画面] 包名-名：描述`；有条目无描述则先占位 `[贴纸:包名-名]`、异步识图后回写库；未入库只给 `[贴纸:summary]`。识图分流：触发词/敏感内容走本地 32B，普通走云端 `qwen-vl-plus`，云端失败回落本地 8B；敏感内容绝不落云端。
+- **收集**（`memory/sticker-collector.js`）：作为第二个 OneBot 客户端连 `:3001`，只处理 lzt 的私聊；遇 `market_face`/`mface` 且有 `url` → 按 url hash 去重 → 下载到 `stickers/from-lzt/` → 追加库条目（`packName: 'lzt'`、`from: 'lzt'`，保留 packId/id 供识别）。每条消息只收第一个贴纸。
+- **出站注入**：cyx 写 `[贴纸:包名-名]`（全角/半角冒号都认）→ filter 查 `STICKER_ALIAS_MAP`（由库中非 lzt 条目构建 → `stickers/favorites/(包名) 名.png`），从文本移除标记，最后以 OneBot `image` segment 追加 `file: 绝对路径`，同图去重。别名未命中时，按自然语言情绪词/贴纸名子串做安全网匹配（每次最多一个）。LLOneBot **不能发送 `mface`**：出站 `mface` 一律反查库转本地图片，查不到就丢弃。
+- 正文不要写出站路径或 CQ 码示例，规则见下方「操作纪律」。
+
 ## 启动时
 
 当通过 cc-connect 启动本项目的 Claude Code 会话时，你不应该：
@@ -85,7 +93,7 @@ cyx 已解锁四类"明确触发"式重工具，规则详见 `.claude/skills/cyx
 
 | 症状 | 可能原因 | 修复 |
 |------|---------|------|
-| cyx 不回消息（全部卡死） | 模型错配 / cc-connect 配置异常 | 检查 `C:\Users\ko'i\.cc-connect\config.toml` — model 当前应为 `deepseek-v4-flash`（全局 `~/.claude/settings.json` 各档模型均映射 flash），`reset_on_idle_mins = 120`（**不要改成 0**——0 会禁用自动重置，会话上下文永不重置，11 天可攒到 918K tokens 超 1M 上限，导致每条回复都报 `API Error: 400 maximum context length`；120 是 lzt 指定的"对话停止后"重置窗口） |
+| cyx 不回消息（全部卡死） | 模型错配 / cc-connect 配置异常 | 检查 `C:\Users\ko'i\.cc-connect\config.toml` — model 当前应为 `deepseek-v4-flash`、endpoint `https://api.deepseek.com/anthropic`（全局 `~/.claude/settings.json` 各档模型均映射 flash），`reset_on_idle_mins = 120`（**不要改成 0**——0 会禁用自动重置，会话上下文永不重置，11 天可攒到 918K tokens 超 1M 上限，导致每条回复都报 `API Error: 400 maximum context length`；120 是 lzt 指定的"对话停止后"重置窗口） |
 | | deepseek API 超时 | 已加 `ANTHROPIC_TIMEOUT=120000`（2 分钟），超时后 Claude Code 报错而非永久卡死 |
 | cyx 不回消息 | cc-connect 不在运行 | watch.js 每 1 分钟检测 + 自动拉起 |
 | | Claude Code 卡死（session 无回复） | watch.js 读 session JSON — 新 session 90s 宽限期 + 3min 超时 → 杀 claude+cc-connect → filter.js 回放最近 5 条消息（含已转发但未回复的） |
